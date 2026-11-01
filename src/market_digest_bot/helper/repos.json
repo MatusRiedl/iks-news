@@ -1,0 +1,10 @@
+[
+  {
+    "name": "iks-news",
+    "github": "MatusRiedl/iks-news",
+    "branch": null,
+    "description": "Iks News: a self-hosted Discord news bot with an AI provider chain, plus this repository helper bot.",
+    "links": ["https://github.com/MatusRiedl/iks-news"],
+    "exclude": []
+  }
+]

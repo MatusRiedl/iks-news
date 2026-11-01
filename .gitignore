@@ -1,0 +1,38 @@
+.venv/
+__pycache__/
+*.pyc
+.vscode/
+.pytest_cache/
+.ruff_cache/
+
+# Secrets: real env files stay local / on the server; only examples are tracked
+.env
+.env.*
+!.env*.example
+
+# Runtime state and scraped Discord history never belong in git
+data/*
+!data/.gitkeep
+
+# Claude Code per-machine files
+.claude/settings.local.json
+.claude/*.lock
+
+# Local-only config: tracked files ship generic samples, these hold the real thing
+*.local.md
+*.local.json
+.deploy.env
+*.url
+
+# Working notes and plans stay out of the public repo; curated docs live in docs/guides/
+plan.md
+PLAN.md
+docs/plans/
+docs/notes/
+
+# Scraped history and member profiles (private)
+history_*.json
+profiles_*.json
+
+# Private pre-push scan terms
+.public-check-terms

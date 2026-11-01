@@ -1,0 +1,11 @@
+# Normalize to LF in the repo regardless of core.autocrlf.
+* text=auto
+
+# Run on Linux (server / container): must stay LF on checkout.
+*.sh text eol=lf
+Dockerfile text eol=lf
+*.yml text eol=lf
+
+# Windows launchers need CRLF.
+*.cmd text eol=crlf
+*.url text eol=crlf

@@ -1,0 +1,40 @@
+services:
+  bot:
+    build: .
+    image: market-digest-bot:latest
+    container_name: market-digest-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ${DATA_PATH:-./data}:/app/data
+    environment:
+      DATA_DIR: /app/data
+      TZ: Europe/Budapest
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Repository helper bot: same image, own token, settings and data. Behind a profile
+  # so it starts only once .env.helper is filled in (deploy.sh checks that).
+  helper:
+    image: market-digest-bot:latest
+    pull_policy: never
+    container_name: puck-helper-bot
+    restart: unless-stopped
+    profiles: ["helper"]
+    env_file:
+      - .env.helper
+    volumes:
+      - ${HELPER_DATA_PATH:-./data-helper}:/app/data
+    environment:
+      BOT_PROFILE: helper
+      DATA_DIR: /app/data
+      TZ: Europe/Budapest
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
