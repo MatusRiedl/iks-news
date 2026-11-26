@@ -20,8 +20,10 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo
 
 import discord
 import httpx
@@ -51,12 +53,15 @@ DOWN_AFTER_FAILURES = 2
 BOARD_SIZE = 10
 LIST_CAP = 5
 RESULTS_SHOWN = 3
-HISTORY_LIMIT = 40
+# Enough history for "games played today" on a busy day; the server allows up to 200.
+HISTORY_LIMIT = 100
 NAME_CAP = 24
+# Players shown per side; the rest become "+N", so a 6v6 Chel game stays one line.
+SIDE_SHOWN = 3
 # Discord allows 4000 characters of text in one layout message; the rest is headroom.
 TEXT_BUDGET = 3800
 # Bumped when the message format changes: an older panel is replaced by a new post.
-LAYOUT_VERSION = 2
+LAYOUT_VERSION = 3
 # Discord allows 2 channel renames per 10 minutes.
 RENAME_GAP_SECONDS = 330
 _SOURCES = ("board", "lobbies", "history")
@@ -80,7 +85,27 @@ _DOTS = {STATE_UP: "🟢", STATE_PARTIAL: "🟠", STATE_DOWN: "🔴"}
 _DOT_PREFIX = re.compile("^(?:🟢|🟠|🔴|⚪)")
 _MEDALS = {1: "🥇", 2: "🥈", 3: "🥉"}
 _KEYCAPS = {4: "4️⃣", 5: "5️⃣", 6: "6️⃣", 7: "7️⃣", 8: "8️⃣", 9: "9️⃣", 10: "🔟"}
-_MODE_LABELS = {"versus": "Versus", "shootout": "Shootout", "threes": "3-on-3"}
+_MODE_LABELS = {
+    "versus": "Versus",
+    "shootout": "Shootout",
+    "threes": "3-on-3",
+    # World of Chel modes (overtime_core/rules.py on the server).
+    "chel_dropin": "Chel Drop-in",
+    "chel_dropin3": "Chel Drop-in 3v3",
+    "chel_gm3on3": "Chel GM 3v3",
+    "chel_club": "Chel Club",
+    "chel_club3": "Chel Club 3v3",
+    "chel_playoffs": "Chel Playoffs",
+    "chel_playoffs3": "Chel Playoffs 3v3",
+    "chel_ones": "Chel Ones",
+    "chel_proam": "Chel Pro-Am",
+    "chel_otp": "Chel OTP",
+}
+# A label that already names the team size gets no "2v2" suffix.
+_HAS_SIZE = re.compile(r"\d+(?:v|-on-)\d+")
+# Match results that count as a game played (the server's resolve() statuses).
+_PLAYED = frozenset(("confirmed", "disputed", "waiting"))
+_HIGHLIGHT_ICONS = {"climber": "📈", "streak": "🔥", "upset": "💥", "active": "🏃"}
 # The Overtime app shows only the period length and the game style of a match's rules.
 _RULE_STYLES = ("Arcade", "Traditional", "Competitive", "Full sim")
 _RULE_MINUTES = re.compile(r"\d+ min")
@@ -153,6 +178,7 @@ class OpenLobby:
     seats: str
     code: str
     opened: int
+    players: int = 0  # humans in the lobby, host included
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,15 +209,19 @@ def _name(value: Any) -> str:
     return _escape(text)
 
 
-def _names(names: tuple[str, ...]) -> str:
-    return ", ".join(_name(n) for n in names) or "?"
+def _side(names: tuple[str, ...]) -> str:
+    """'A & B & C', or 'A & B & C +3' for a bigger side."""
+    shown = " & ".join(_name(n) for n in names[:SIDE_SHOWN]) or "?"
+    hidden = len(names) - SIDE_SHOWN
+    return f"{shown} +{hidden}" if hidden > 0 else shown
 
 
 def mode_label(mode: Any, sides: tuple[tuple[Any, ...], ...] = ()) -> str:
-    """'Versus', 'Shootout', '3-on-3'; a team game adds its size ('Versus 2v2')."""
+    """'Versus', 'Shootout', '3-on-3', 'Chel Drop-in 3v3'; a team game adds its size ('Versus 2v2')
+    unless the label already has one."""
     raw = str(mode or "versus").strip()
     label = _MODE_LABELS.get(raw) or raw.replace("_", " ").capitalize() or "Game"
-    if len(sides) == 2 and any(len(side) > 1 for side in sides):
+    if len(sides) == 2 and any(len(side) > 1 for side in sides) and not _HAS_SIZE.search(label):
         label += f" {len(sides[0])}v{len(sides[1])}"
     return label
 
@@ -250,7 +280,8 @@ def open_lobbies(rows: list[dict[str, Any]], opened: dict[str, int], now: float)
             when = int(round((now - age) / 60) * 60)
         players, cap = row.get("players"), row.get("cap")
         seats = f"{players}/{cap}" if isinstance(players, int) and isinstance(cap, int) else str(players or "?")
-        lobbies.append(OpenLobby(str(row.get("host") or "?"), mode_label(row.get("mode")), seats, code, when))
+        count = players if isinstance(players, int) and players > 0 else 0
+        lobbies.append(OpenLobby(str(row.get("host") or "?"), mode_label(row.get("mode")), seats, code, when, count))
     for gone in set(opened) - seen:
         del opened[gone]
     return sorted(lobbies, key=lambda lobby: lobby.opened)
@@ -317,6 +348,32 @@ def recent_results(matches: list[dict[str, Any]], limit: int = RESULTS_SHOWN) ->
     return sorted(rows, key=lambda row: row.finished, reverse=True)[:limit]
 
 
+def games_today(
+    matches: list[dict[str, Any]], now: float, zone: ZoneInfo, limit: int = HISTORY_LIMIT
+) -> tuple[int, bool]:
+    """(games played since local midnight, capped). Capped means the history response was full and even its
+    oldest match is from today, so there were more."""
+    midnight = datetime.fromtimestamp(now, zone).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    count = 0
+    starts = []
+    for match in matches:
+        started = match.get("started")
+        if not isinstance(started, (int, float)):
+            continue
+        starts.append(started)
+        result = match.get("result")
+        if started >= midnight and not is_live(match) and isinstance(result, dict) and result.get("status") in _PLAYED:
+            count += 1
+    return count, len(matches) >= limit and bool(starts) and min(starts) >= midnight
+
+
+def online_count(games: list[LiveGame], lobbies: list[OpenLobby]) -> int:
+    """Players on the ice plus players in open lobbies; a host who is also in a game counts once."""
+    playing = {name for game in games for side in game.sides for name in side}
+    waiting = sum(max(0, lobby.players - (lobby.host in playing)) for lobby in lobbies)
+    return len(playing) + waiting
+
+
 # --- Rendering (pure: the same input always gives the same text) ----------------
 
 
@@ -332,64 +389,40 @@ def _every(seconds: int) -> str:
     return f"every {seconds} seconds"
 
 
-def _capped(lines: list[list[str]], cap: int, more: str) -> list[str]:
-    """Up to `cap` rows (each one or more lines), then '+N more …'."""
-    shown = [line for row in lines[:cap] for line in row]
-    hidden = len(lines) - min(len(lines), cap)
-    return shown + ([f"-# +{hidden} more {more}"] if hidden else [])
-
-
 def render_header(
     state: str,
     since: float | None,
     *,
     games: list[LiveGame] | None,
     lobbies: list[OpenLobby] | None,
-    ranked: int | None,
-    checked_at: float | None,
+    online: int | None,
+    today: tuple[int, bool] | None,
     interval: int,
 ) -> str:
-    """`games` / `lobbies` None: that source kept failing (or never answered), so its count is unknown."""
+    """A None count means its source kept failing (or never answered), so it shows as "–"."""
     lines = [f"## {_HEADERS.get(state, _HEADERS[STATE_UNKNOWN])}"]
-    updated = f"updated <t:{int(checked_at)}:R>" if checked_at is not None else ""
     if state == STATE_DOWN:
         lines.append(f"The server stopped answering <t:{int(since)}:R>." if since else "The server isn't answering.")
-        sub = [f"Still checking {_every(interval)}", updated]
+        lines.append(f"-# Still checking {_every(interval)}")
+        return "\n".join(lines)
+    lines.append(" · ".join((
+        "**–** live games" if games is None else _plural(len(games), "live game"),
+        "**–** lobbies" if lobbies is None else _plural(len(lobbies), "lobby", "lobbies"),
+        f"**{'–' if online is None else online}** online",
+    )))
+    if today is None:
+        lines.append("📅 **–** games played today")
     else:
-        counts = []
-        if games is None:
-            counts.append("**–** games on the ice")
-        elif games:
-            counts.append(_plural(len(games), "game") + " on the ice")
-        else:
-            counts.append("No games right now")
-        if lobbies is None:
-            counts.append("**–** open lobbies")
-        elif lobbies:
-            counts.append(_plural(len(lobbies), "lobby", "lobbies") + " open")
-        if ranked is not None:
-            counts.append(f"**{ranked}** ranked")
-        lines.append(" · ".join(counts))
-        since_text = ""
-        if since and state in (STATE_UP, STATE_PARTIAL):
-            since_text = f"{'Online' if state == STATE_UP else 'Partly answering'} since <t:{int(since)}:R>"
-        sub = [since_text, updated]
-    sub_text = " · ".join(part for part in sub if part)
-    if sub_text:
-        lines.append(f"-# {sub_text[0].upper()}{sub_text[1:]}")
+        count, capped = today
+        word = "game" if count == 1 and not capped else "games"
+        lines.append(f"📅 **{count}{'+' if capped else ''}** {word} played today")
     return "\n".join(lines)
 
 
 def render_live(
-    games: list[LiveGame] | None,
-    lobbies: list[OpenLobby] | None,
-    *,
-    games_ok: bool = True,
-    lobbies_ok: bool = True,
-    cap: int = LIST_CAP,
-    interval: int = 60,
+    games: list[LiveGame] | None, *, games_ok: bool = True, cap: int = LIST_CAP, interval: int = 60
 ) -> str:
-    """`games_ok` / `lobbies_ok` False: that source kept failing, so its old rows are not shown as live."""
+    """Live games, one blank line apart. `games_ok` False: the source kept failing, so old rows are not shown."""
     lines = ["### 🏒 On the ice"]
     if not games_ok:
         lines.append("-# Live games come back as soon as the server answers.")
@@ -400,38 +433,38 @@ def render_live(
         lines.append(f"-# Nobody is playing. Open a lobby in the Overtime app and it shows up here {soon}.")
     else:
         rows = []
-        for game in games:
-            players = " vs ".join(f"**{_names(side)}**" for side in game.sides) or "?"
-            detail = " · ".join(part for part in (game.mode, game.rules, f"started <t:{game.started}:R>") if part)
-            rows.append([players, f"-# {detail}"])
-        lines += _capped(rows, cap, "games")
+        for game in games[:cap]:
+            players = " vs ".join(f"**{_side(side)}**" for side in game.sides) or "?"
+            rows.append(f"{players}\n-# {game.mode} · started <t:{game.started}:R>")
+        lines.append("\n\n".join(rows))
+        if len(games) > cap:
+            lines.append(f"-# +{len(games) - cap} more games")
+    return "\n".join(lines)
 
-    playing = {name for game in games or [] for side in game.sides for name in side} if games_ok else set()
+
+def render_lobbies(lobbies: list[OpenLobby] | None, *, lobbies_ok: bool = True, cap: int = LIST_CAP) -> str | None:
+    """Open lobbies, one line each, or None when there are none (the part is left out)."""
     if not lobbies_ok:
-        lines += ["### 🚪 Open lobbies", "-# Lobbies come back as soon as the server answers."]
-    elif lobbies:
-        rows = []
-        for lobby in lobbies:
-            head = " · ".join(
-                part for part in (f"**{_name(lobby.host)}**", lobby.mode, lobby.seats,
-                                  f"`{lobby.code}`" if lobby.code else "") if part
-            )
-            busy = "Host is in a game · " if lobby.host in playing else ""
-            rows.append([head, f"-# {busy}opened <t:{lobby.opened}:R>"])
-        lines += ["### 🚪 Open lobbies", *_capped(rows, cap, "lobbies")]
+        return "### 🚪 Open lobbies\n-# Lobbies come back as soon as the server answers."
+    if not lobbies:
+        return None
+    lines = ["### 🚪 Open lobbies"]
+    for lobby in lobbies[:cap]:
+        code = f"`{lobby.code}`" if lobby.code else ""
+        lines.append(" · ".join(part for part in (f"**{_name(lobby.host)}**", lobby.mode, lobby.seats, code) if part))
+    if len(lobbies) > cap:
+        lines.append(f"-# +{len(lobbies) - cap} more lobbies")
     return "\n".join(lines)
 
 
 def render_results(results: list[Result]) -> str | None:
-    """Recent confirmed results, or None when there are none (the section is left out)."""
+    """Recent confirmed results, one line each, or None when there are none (the section is left out)."""
     if not results:
         return None
     lines = ["### ✅ Recent results"]
     for row in results:
-        lines.append(f"**{_names(row.winners)}** {row.score} {_names(row.losers)}")
-        left = f"{_name(row.left)} left the game" if row.left else ""
-        detail = [row.mode, row.teams, left, row.deltas, f"<t:{row.finished}:R>" if row.finished else ""]
-        lines.append("-# " + " · ".join(part for part in detail if part))
+        forfeit = " (forfeit)" if row.left else ""
+        lines.append(f"**{_side(row.winners)}** {row.score} {_side(row.losers)}{forfeit}")
     return "\n".join(lines)
 
 
@@ -456,19 +489,20 @@ def _player_line(player: dict[str, Any]) -> str:
 
 
 def _highlight_line(highlight: dict[str, Any]) -> str:
-    """'Climber of the week · **Name** +99'. Some values already name the player
-    ('Name beat Other 2-0'), so the name is added only when the value lacks it."""
+    """'📈 Climber of the week — **Name** +99'. Some values already start with the player's name
+    ('Name beat Other 2-0'); that name is bolded in place instead of being repeated."""
+    icon = _HIGHLIGHT_ICONS.get(str(highlight.get("kind") or ""), "⭐")
     title = _name(highlight.get("title") or "Highlight")
     name, value = str(highlight.get("name") or "").strip(), str(highlight.get("value") or "").strip()
+    if name and value.startswith(name):
+        return f"{icon} {title} — **{_name(name)}**{_escape(value[len(name):])}"
     if name and name not in value:
-        return f"{title} · **{_name(name)}** {_escape(value)}".rstrip()
-    return f"{title} · {_escape(value)}"
+        return f"{icon} {title} — **{_name(name)}** {_escape(value)}".rstrip()
+    return f"{icon} {title} — {_escape(value)}"
 
 
-def render_board(
-    board: dict[str, Any] | None, *, stale_since: float | None = None, highlights: bool = True
-) -> str:
-    """The top BOARD_SIZE, grouped under tier labels, then the week's highlights.
+def render_board(board: dict[str, Any] | None, *, stale_since: float | None = None) -> str:
+    """The top BOARD_SIZE: emoji, rating, name, W–L and win streak.
     `stale_since`: the board kept failing; the last good one stays, marked with when it was fetched."""
     lines = ["### 🏆 Leaderboard"]
     if stale_since is not None:
@@ -479,18 +513,16 @@ def render_board(
     players = [p for p in board.get("players") or [] if isinstance(p, dict)][:BOARD_SIZE]
     if not players:
         lines.append("-# No rated games yet.")
-    tier = None
-    for player in players:
-        rank = player.get("rank")
-        this_tier = str(player.get("tier") or "") if isinstance(rank, int) and rank > 0 else "Placement"
-        if this_tier and this_tier != tier:
-            lines.append(f"-# {_name(this_tier)}")
-            tier = this_tier
-        lines.append(_player_line(player))
-    rows = [_highlight_line(h) for h in board.get("highlights") or [] if isinstance(h, dict)] if highlights else []
-    if rows:
-        lines += ["### ⭐ This week", *rows[:LIST_CAP]]
+    lines += [_player_line(player) for player in players]
     return "\n".join(lines)
+
+
+def render_week(board: dict[str, Any] | None) -> str | None:
+    """The week's highlights from the board, or None when there are none (the section is left out)."""
+    if not isinstance(board, dict):
+        return None
+    rows = [_highlight_line(h) for h in board.get("highlights") or [] if isinstance(h, dict)][:LIST_CAP]
+    return "\n".join(["### ⭐ This week", *rows]) if rows else None
 
 
 # --- The message ---------------------------------------------------------------
@@ -498,15 +530,16 @@ def render_board(
 
 @dataclass(frozen=True, slots=True)
 class Panel:
-    """What the message shows: text blocks split by dividers, an optional link button, a footer."""
+    """What the message shows: sections split by dividers (each one or more text parts, spaced apart
+    without a divider), an optional link button and a footer."""
 
     colour: int
-    blocks: tuple[str, ...]
+    blocks: tuple[tuple[str, ...], ...]
     button_url: str | None
     footer: str
 
     def text_length(self) -> int:
-        return sum(len(block) for block in self.blocks) + len(self.footer)
+        return sum(len(part) for block in self.blocks for part in block) + len(self.footer)
 
 
 def build_view(panel: Panel) -> discord.ui.LayoutView:
@@ -515,8 +548,11 @@ def build_view(panel: Panel) -> discord.ui.LayoutView:
     container = discord.ui.Container(accent_colour=panel.colour)
     for index, block in enumerate(panel.blocks):
         if index:
-            container.add_item(discord.ui.Separator())
-        container.add_item(discord.ui.TextDisplay(block))
+            container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.large))
+        for part_index, part in enumerate(block):
+            if part_index:
+                container.add_item(discord.ui.Separator(visible=False, spacing=discord.SeparatorSpacing.large))
+            container.add_item(discord.ui.TextDisplay(part))
     if panel.button_url:
         container.add_item(
             discord.ui.ActionRow(
@@ -617,6 +653,8 @@ class LiveStatusCog(commands.Cog):
         self.extras = config.status_extras
         self.interval = config.status_interval_seconds
         self.board_url = f"{config.overtime_url}/board"
+        # "Games played today" counts from midnight in this zone.
+        self.zone = ZoneInfo(config.status_timezone)
         self.client = client or OvertimeClient(config.overtime_url)
         self.store = PanelStore(config.data_dir / "helper" / "live_status.json")
         self.state = self.store.load()
@@ -628,6 +666,7 @@ class LiveStatusCog(commands.Cog):
         self._games: list[LiveGame] | None = None
         self._lobbies: list[OpenLobby] | None = None
         self._results: list[Result] = []
+        self._today: tuple[int, bool] | None = None
         self._started: dict[int, int] = {}
         self._opened: dict[str, int] = {}
         self._bad_ticks = 0
@@ -708,43 +747,47 @@ class LiveStatusCog(commands.Cog):
                 break
             panel = self._render(checked_at, *caps)
         if panel.text_length() > TEXT_BUDGET:  # only with absurd names or rules; never let Discord refuse it
-            share = max(200, (TEXT_BUDGET - len(panel.footer)) // max(1, len(panel.blocks)))
-            blocks = tuple(b if len(b) <= share else b[: share - 1] + "…" for b in panel.blocks)
+            parts = sum(len(block) for block in panel.blocks)
+            share = max(200, (TEXT_BUDGET - len(panel.footer)) // max(1, parts))
+            blocks = tuple(
+                tuple(p if len(p) <= share else p[: share - 1] + "…" for p in block) for block in panel.blocks
+            )
             panel = Panel(panel.colour, blocks, panel.button_url, panel.footer)
         return panel
 
     def _render(self, checked_at: float | None, cap: int, results: int, highlights: bool) -> Panel:
         games_ok, lobbies_ok, board_ok = self._fresh("history"), self._fresh("lobbies"), self._fresh("board")
-        ranked = self._board.get("ranked") if board_ok and isinstance(self._board, dict) else None
-        blocks: list[str] = []
+        games = self._games if games_ok else None
+        lobbies = self._lobbies if lobbies_ok else None
+        blocks: list[tuple[str, ...]] = []
         for name in self.panels:
             if name == "status":
-                blocks.append(
-                    render_header(
-                        self.state.status,
-                        self.state.since,
-                        games=self._games if games_ok else None,
-                        lobbies=self._lobbies if lobbies_ok else None,
-                        ranked=ranked if isinstance(ranked, int) else None,
-                        checked_at=checked_at,
-                        interval=self.interval,
-                    )
+                online = online_count(games, lobbies) if games is not None and lobbies is not None else None
+                header = render_header(
+                    self.state.status,
+                    self.state.since,
+                    games=games,
+                    lobbies=lobbies,
+                    online=online,
+                    today=self._today if games_ok else None,
+                    interval=self.interval,
                 )
+                blocks.append((header,))
             elif name == "live":
-                blocks.append(
-                    render_live(self._games, self._lobbies, games_ok=games_ok, lobbies_ok=lobbies_ok, cap=cap,
-                                interval=self.interval)
-                )
+                live = render_live(self._games, games_ok=games_ok, cap=cap, interval=self.interval)
+                waiting = render_lobbies(self._lobbies, lobbies_ok=lobbies_ok, cap=cap)
+                blocks.append((live, waiting) if waiting else (live,))
             elif name == "results" and results:
                 text = render_results(self._results[:results])
                 if text:
-                    blocks.append(text)
+                    blocks.append((text,))
             elif name == "board":
                 stale_since = None if board_ok else self._ok_at.get("board")
-                blocks.append(render_board(self._board, stale_since=stale_since, highlights=highlights))
-        footer = f"Checks {_every(self.interval)} · web API only, not the game or relay ports"
-        if "status" not in self.panels and checked_at is not None:
-            footer = f"Updated <t:{int(checked_at)}:R> · {footer[0].lower()}{footer[1:]}"
+                blocks.append((render_board(self._board, stale_since=stale_since),))
+                week = render_week(self._board) if highlights else None
+                if week:
+                    blocks.append((week,))
+        footer = f"Updated <t:{int(checked_at)}:R>" if checked_at is not None else f"Updates {_every(self.interval)}"
         return Panel(
             _COLOURS.get(self.state.status, _COLOURS[STATE_UNKNOWN]),
             tuple(blocks),
@@ -788,6 +831,7 @@ class LiveStatusCog(commands.Cog):
             else:
                 self._games = live_games(result, self._started, now)
                 self._results = recent_results(result)
+                self._today = games_today(result, now, self.zone)
 
         if not errors:
             self._bad_ticks = 0

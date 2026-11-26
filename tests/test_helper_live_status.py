@@ -5,16 +5,23 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
+from zoneinfo import ZoneInfo
 
 import discord
 import httpx
 
 from market_digest_bot.config import ConfigError
-from market_digest_bot.helper.config import DEFAULT_STATUS_EXTRAS, STATUS_PANELS, parse_status_settings
+from market_digest_bot.helper.config import (
+    DEFAULT_STATUS_EXTRAS,
+    STATUS_PANELS,
+    parse_status_settings,
+    parse_status_timezone,
+)
 from market_digest_bot.helper.live_status import (
     BOARD_SIZE,
     LAYOUT_VERSION,
@@ -32,15 +39,19 @@ from market_digest_bot.helper.live_status import (
     PanelStore,
     build_view,
     dotted_name,
+    games_today,
     live_games,
     match_sides,
     mode_label,
+    online_count,
     open_lobbies,
     recent_results,
     render_board,
     render_header,
     render_live,
+    render_lobbies,
     render_results,
+    render_week,
     short_rules,
 )
 
@@ -219,7 +230,7 @@ def _bot(
     config = SimpleNamespace(
         status_channel_id=CHANNEL_ID, overtime_url="https://example.com", status_interval_seconds=interval,
         status_panels=panels, status_extras=extras, data_dir=data_dir, guild_ids=frozenset({GUILD_ID}),
-        owner_id=OWNER_ID,
+        owner_id=OWNER_ID, status_timezone="Europe/Bratislava",
     )
 
     async def wait_until_ready() -> None:
@@ -235,79 +246,99 @@ def _bot(
 
 
 class RenderTests(unittest.TestCase):
-    def test_board_groups_tiers_with_medals_and_streaks(self) -> None:
+    def test_board_rows_have_medals_ratings_and_streaks_without_tiers(self) -> None:
         text = render_board(_board(15))
         lines = text.splitlines()
         self.assertEqual(lines[0], "### 🏆 Leaderboard")
-        self.assertEqual(lines[1], "-# Pro")
-        self.assertEqual(lines[2], "🥇 `1170` **Player1** · 9–1 · 🔥 4")
-        self.assertIn("🥈", lines[3])
-        self.assertEqual(lines[4], "-# Rookie")
-        self.assertIn("🥉 `1110` **Player3**", lines[5])
+        self.assertEqual(lines[1], "🥇 `1170` **Player1** · 9–1 · 🔥 4")
+        self.assertIn("🥈", lines[2])
+        self.assertIn("🥉 `1110` **Player3**", lines[3])
         self.assertIn("4️⃣ `1080` Player4 · ", text)  # no bold below the top 3
         self.assertIn("🔟", text)
         self.assertNotIn("Player11", text)
-        self.assertEqual(sum(1 for line in lines if "`" in line), BOARD_SIZE)
-        self.assertIn("### ⭐ This week\nClimber of the week · **Player1** \\+99".replace("\\+", "+"), text)
+        self.assertEqual(len(lines), 1 + BOARD_SIZE)
+        for gone in ("Pro", "Rookie", "This week", "Climber"):
+            self.assertNotIn(gone, text)
 
     def test_ratings_line_up(self) -> None:
         board = _board(1)
         board["players"][0]["rating"] = 988
         self.assertIn("` 988`", render_board(board))
 
-    def test_highlight_value_that_names_the_player_is_not_doubled(self) -> None:
-        board = _board(1)
-        board["highlights"] = [
-            {"title": "Upset of the week", "name": "Zed_Example", "value": "Zed_Example beat Player1 2-0 (27% chance)"},
-            {"title": "Most active", "name": "Player1", "value": "12 games this week"},
-        ]
-        text = render_board(board)
-        self.assertIn("Upset of the week · Zed\\_Example beat Player1 2\\-0 \\(27% chance\\)", text)
-        self.assertEqual(text.count("Zed"), 1)
-        self.assertIn("Most active · **Player1** 12 games this week", text)
-        self.assertNotIn("This week", render_board(board, highlights=False))
-
     def test_board_empty_states(self) -> None:
         self.assertIn("No data yet.", render_board(None))
         self.assertIn("No rated games yet.", render_board(_board(0)))
 
-    def test_board_marks_placement_players(self) -> None:
+    def test_board_marks_placement_players_without_a_label(self) -> None:
         board = _board(1)
         board["players"].append({"rank": None, "name": "Newbie", "rating": 1000, "tier": None, "w": 1, "l": 0})
-        lines = render_board(board, highlights=False).splitlines()
-        self.assertEqual(lines[-2:], ["-# Placement", "▫️ `1000` Newbie · 1–0"])
+        text = render_board(board)
+        self.assertEqual(text.splitlines()[-1], "▫️ `1000` Newbie · 1–0")
+        self.assertNotIn("Placement", text)
 
     def test_stale_board_is_kept_and_marked(self) -> None:
         text = render_board(_board(2), stale_since=NOW)
         self.assertIn("Player1", text)
         self.assertIn(f"Not updated since <t:{int(NOW)}:R>", text)
 
+    def test_week_highlights_have_icons_and_bold_names(self) -> None:
+        self.assertEqual(render_week(_board()), "### ⭐ This week\n📈 Climber of the week — **Player1** +99")
+        board = _board(1)
+        board["highlights"] = [
+            {"kind": "upset", "title": "Upset of the week", "name": "Zed_Example",
+             "value": "Zed_Example beat Player1 2-0 (27% chance)"},
+            {"kind": "active", "title": "Most active", "name": "Player1", "value": "12 games this week"},
+            {"kind": "streak", "title": "Hot streak", "name": "Player2", "value": "6 wins in a row"},
+            {"kind": "new", "title": "Something new", "name": "", "value": "Player3 did it"},
+        ]
+        text = render_week(board)
+        self.assertIn("💥 Upset of the week — **Zed\\_Example** beat Player1 2\\-0 \\(27% chance\\)", text)
+        self.assertEqual(text.count("Zed"), 1)  # a name the value starts with is bolded, not repeated
+        self.assertIn("🏃 Most active — **Player1** 12 games this week", text)
+        self.assertIn("🔥 Hot streak — **Player2** 6 wins in a row", text)
+        self.assertIn("⭐ Something new — Player3 did it", text)
+
+    def test_week_is_left_out_without_highlights(self) -> None:
+        board = _board(1)
+        board["highlights"] = []
+        self.assertIsNone(render_week(board))
+        self.assertIsNone(render_week(None))
+
     def test_live_caps_long_lists(self) -> None:
         games = live_games([_match(i) for i in range(1, LIST_CAP + 4)], {}, NOW)
-        text = render_live(games, [])
+        text = render_live(games)
         self.assertIn("-# +3 more games", text)
         self.assertEqual(text.count(" vs "), LIST_CAP)
 
-    def test_live_rows_show_mode_rules_and_start(self) -> None:
-        games = live_games([_match()], {}, NOW)
-        text = render_live(games, open_lobbies([_lobby()], {}, NOW))
-        self.assertIn("**Alpha** vs **Bravo**\n-# Versus · 4 min · Competitive · started <t:", text)
-        self.assertIn("### 🚪 Open lobbies\n**Host** · Versus · 1/2 · `AB12C`\n-# opened <t:", text)
-
-    def test_lobby_whose_host_is_playing_is_marked(self) -> None:
-        games = live_games([_match()], {}, NOW)
-        text = render_live(games, open_lobbies([_lobby(host="Alpha")], {}, NOW))
-        self.assertIn("-# Host is in a game · opened <t:", text)
+    def test_live_rows_show_mode_and_start_a_blank_line_apart(self) -> None:
+        games = live_games([_match(1), _match(2, live=60)], {}, NOW)
+        start1, start2 = int(NOW - 120), int(NOW - 60)
+        self.assertEqual(
+            render_live(games),
+            "### 🏒 On the ice\n"
+            f"**Alpha** vs **Bravo**\n-# Versus · started <t:{start1}:R>\n\n"
+            f"**Alpha** vs **Bravo**\n-# Versus · started <t:{start2}:R>",
+        )
 
     def test_live_empty_and_unreachable(self) -> None:
-        empty = render_live([], [])
-        self.assertIn("Nobody is playing.", empty)
-        self.assertNotIn("Open lobbies", empty)  # no lobby section without lobbies
-        self.assertIn("No data yet.", render_live(None, None))
-        stale = render_live([], [], games_ok=False, lobbies_ok=False)
-        self.assertIn("Live games come back as soon as the server answers.", stale)
-        self.assertIn("Lobbies come back as soon as the server answers.", stale)
-        self.assertIn("shows up here soon", render_live([], [], interval=120))
+        self.assertIn("Nobody is playing.", render_live([]))
+        self.assertIn("No data yet.", render_live(None))
+        self.assertIn("Live games come back as soon as the server answers.", render_live([], games_ok=False))
+        self.assertIn("shows up here soon", render_live([], interval=120))
+
+    def test_lobbies_are_one_line_each(self) -> None:
+        lobbies = open_lobbies([_lobby(), _lobby("XY", age=10, host="Other")], {}, NOW)
+        self.assertEqual(
+            render_lobbies(lobbies),
+            "### 🚪 Open lobbies\n**Host** · Versus · 1/2 · `AB12C`\n**Other** · Versus · 1/2 · `XY`",
+        )
+        many = open_lobbies([_lobby(f"C{i}") for i in range(LIST_CAP + 2)], {}, NOW)
+        self.assertIn("-# +2 more lobbies", render_lobbies(many))
+
+    def test_lobbies_empty_and_unreachable(self) -> None:
+        self.assertIsNone(render_lobbies([]))
+        self.assertIsNone(render_lobbies(None))
+        self.assertIn("Lobbies come back as soon as the server answers.", render_lobbies([], lobbies_ok=False))
 
     def test_live_start_time_is_stable_across_ticks(self) -> None:
         started: dict[int, int] = {}
@@ -322,7 +353,7 @@ class RenderTests(unittest.TestCase):
         first = open_lobbies([_lobby(age=30)], opened, NOW)
         later = open_lobbies([_lobby(age=91)], opened, NOW + 60.7)
         self.assertEqual(first[0].opened, later[0].opened)
-        self.assertEqual(first[0].seats, "1/2")
+        self.assertEqual((first[0].seats, first[0].players), ("1/2", 1))
         open_lobbies([], opened, NOW)
         self.assertEqual(opened, {})
 
@@ -335,53 +366,103 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(match_sides(_match()), (("Alpha",), ("Bravo",)))
         game = live_games([{**_match(), "players": players}], {}, NOW)[0]
         self.assertEqual(game.mode, "Versus 2v1")
-        self.assertIn("**A, B** vs **C**", render_live([game], []))
+        self.assertIn("**A & B** vs **C**", render_live([game]))
+
+    def test_big_sides_show_three_names_and_a_count(self) -> None:
+        players = [{"pid": f"{s}{i}", "name": f"{s}{i}", "side": n} for n, s in enumerate("PQ") for i in range(6)]
+        game = live_games([{**_match(), "mode": "chel_club", "players": players}], {}, NOW)[0]
+        text = render_live([game])
+        self.assertIn("**P0 & P1 & P2 +3** vs **Q0 & Q1 & Q2 +3**\n-# Chel Club 6v6 · started", text)
 
     def test_names_are_escaped_and_capped(self) -> None:
         games = live_games([_match(players=[{"name": "*x*"}, {"name": "N" * 40}])], {}, NOW)
-        text = render_live(games, [])
-        self.assertIn("**\\*x\\*** vs **" + "N" * 23 + "…**", text)
+        self.assertIn("**\\*x\\*** vs **" + "N" * 23 + "…**", render_live(games))
 
     def test_rows_with_missing_keys_still_render(self) -> None:
-        text = render_live(live_games([{"id": 1, "live": 5}], {}, NOW), open_lobbies([{}], {}, NOW))
-        self.assertIn("?", text)
-        self.assertIn("**?** · Versus · ?", text)
+        self.assertIn("?", render_live(live_games([{"id": 1, "live": 5}], {}, NOW)))
+        self.assertIn("**?** · Versus · ?", render_lobbies(open_lobbies([{}], {}, NOW)))
 
     def test_mode_labels_and_short_rules(self) -> None:
         self.assertEqual(mode_label("threes"), "3-on-3")
-        self.assertEqual(mode_label("chel_ones"), "Chel ones")
+        self.assertEqual(mode_label("threes", (("a", "b", "c"), ("d", "e", "f"))), "3-on-3")
+        self.assertEqual(mode_label("chel_ones"), "Chel Ones")
+        self.assertEqual(mode_label("chel_proam"), "Chel Pro-Am")
+        self.assertEqual(mode_label("chel_dropin3", (("a", "b", "c"), ("d", "e", "f"))), "Chel Drop-in 3v3")
+        self.assertEqual(mode_label("some_new_mode"), "Some new mode")
         self.assertEqual(mode_label(None), "Versus")
         self.assertEqual(short_rules("5 min · Full sim · Penalties off · 5 min 3 on 3, then shootout"), "5 min · Full sim")
         self.assertEqual(short_rules("Default rules"), "")
 
-    def test_header_counts_and_states(self) -> None:
+    def test_header_counts(self) -> None:
         games = live_games([_match()], {}, NOW)
         lobbies = open_lobbies([_lobby(), _lobby("XY")], {}, NOW)
-        up = render_header(STATE_UP, NOW, games=games, lobbies=lobbies, ranked=12, checked_at=NOW + 5, interval=60)
+        up = render_header(STATE_UP, NOW, games=games, lobbies=lobbies, online=4, today=(12, False), interval=60)
         self.assertEqual(
             up,
-            "## 🟢 Overtime is online\n**1** game on the ice · **2** lobbies open · **12** ranked\n"
-            f"-# Online since <t:{int(NOW)}:R> · updated <t:{int(NOW) + 5}:R>",
+            "## 🟢 Overtime is online\n**1** live game · **2** lobbies · **4** online\n📅 **12** games played today",
         )
-        quiet = render_header(STATE_UP, NOW, games=[], lobbies=[], ranked=None, checked_at=None, interval=60)
-        self.assertIn("No games right now\n", quiet)
-        unknown = render_header(STATE_UNKNOWN, None, games=None, lobbies=None, ranked=None, checked_at=None,
+        quiet = render_header(STATE_UP, NOW, games=[], lobbies=[], online=0, today=(1, False), interval=60)
+        self.assertIn("**0** live games · **0** lobbies · **0** online\n📅 **1** game played today", quiet)
+        busy = render_header(STATE_UP, NOW, games=[], lobbies=[], online=0, today=(100, True), interval=60)
+        self.assertIn("📅 **100+** games played today", busy)
+
+    def test_header_states(self) -> None:
+        unknown = render_header(STATE_UNKNOWN, None, games=None, lobbies=None, online=None, today=None, interval=60)
+        self.assertEqual(
+            unknown,
+            "## ⚪ Checking Overtime…\n**–** live games · **–** lobbies · **–** online\n📅 **–** games played today",
+        )
+        down = render_header(STATE_DOWN, NOW, games=None, lobbies=None, online=None, today=None, interval=30)
+        self.assertEqual(
+            down,
+            f"## 🔴 Overtime is unreachable\nThe server stopped answering <t:{int(NOW)}:R>.\n"
+            "-# Still checking every 30 seconds",
+        )
+        partial = render_header(STATE_PARTIAL, NOW, games=[], lobbies=None, online=None, today=(3, False),
                                 interval=60)
-        self.assertEqual(unknown, "## ⚪ Checking Overtime…\n**–** games on the ice · **–** open lobbies")
-        down = render_header(STATE_DOWN, NOW, games=None, lobbies=None, ranked=None, checked_at=NOW, interval=30)
-        self.assertIn(f"The server stopped answering <t:{int(NOW)}:R>.", down)
-        self.assertIn("-# Still checking every 30 seconds · updated", down)
-        partial = render_header(STATE_PARTIAL, NOW, games=[], lobbies=None, ranked=3, checked_at=None, interval=60)
-        self.assertIn("-# Partly answering since", partial)
+        self.assertIn("## 🟠 Overtime is partly answering\n**0** live games · **–** lobbies · **–** online", partial)
+
+    def test_games_today_counts_from_local_midnight(self) -> None:
+        zone = ZoneInfo("Europe/Bratislava")
+        midnight = datetime(2027, 1, 15, tzinfo=zone).timestamp()  # NOW is 09:00 there, 08:00 UTC
+
+        def game(started: float, status: str = "confirmed", **extra: Any) -> dict[str, Any]:
+            return {"id": 1, "started": started, "result": {"status": status}, **extra}
+
+        matches = [
+            game(midnight), game(midnight + 60, "disputed"), game(midnight + 120, "waiting"),
+            game(midnight + 180, "open"),  # abandoned or still unreported
+            game(midnight + 240, "waiting", live=30),  # still on the ice
+            game(midnight - 1), {"id": 2, "result": {"status": "confirmed"}},
+        ]
+        self.assertEqual(games_today(matches, NOW, zone), (3, False))
+
+    def test_games_today_uses_summer_time(self) -> None:
+        zone = ZoneInfo("Europe/Bratislava")
+        now = datetime(2027, 7, 15, 0, 30, tzinfo=zone).timestamp()  # 22:30 UTC the day before
+        late = {"started": datetime(2027, 7, 14, 23, 50, tzinfo=zone).timestamp(), "result": {"status": "confirmed"}}
+        early = {"started": datetime(2027, 7, 15, 0, 10, tzinfo=zone).timestamp(), "result": {"status": "confirmed"}}
+        self.assertEqual(games_today([late, early], now, zone), (1, False))
+
+    def test_games_today_is_capped_only_when_the_whole_page_is_today(self) -> None:
+        zone = ZoneInfo("Europe/Bratislava")
+        today = {"started": NOW - 60, "result": {"status": "confirmed"}}
+        yesterday = {"started": NOW - 86_400, "result": {"status": "confirmed"}}
+        self.assertEqual(games_today([today] * 3, NOW, zone, limit=3), (3, True))
+        self.assertEqual(games_today([today, today, yesterday], NOW, zone, limit=3), (2, False))
+        self.assertEqual(games_today([today] * 2, NOW, zone, limit=3), (2, False))
+
+    def test_online_count_does_not_count_a_playing_host_twice(self) -> None:
+        games = live_games([_match()], {}, NOW)  # Alpha vs Bravo
+        lobbies = open_lobbies([_lobby(host="Alpha"), {**_lobby("XY", host="Host"), "players": 2}], {}, NOW)
+        self.assertEqual(online_count(games, lobbies), 4)
+        self.assertEqual(online_count([], []), 0)
 
     def test_pair_result(self) -> None:
         (row,) = recent_results([_match(), _finished()])
         self.assertEqual((row.winners, row.losers, row.score), (("Bravo",), ("Alpha",), "4–0"))
         self.assertEqual((row.teams, row.deltas, row.finished), ("OTT vs CAR", "+22 / −13", int(NOW - 600)))
-        self.assertEqual(
-            render_results([row]),
-            f"### ✅ Recent results\n**Bravo** 4–0 Alpha\n-# Versus · OTT vs CAR · +22 / −13 · <t:{int(NOW - 600)}:R>",
-        )
+        self.assertEqual(render_results([row]), "### ✅ Recent results\n**Bravo** 4–0 Alpha")
 
     def test_team_result_and_forfeit(self) -> None:
         forfeit = _finished(6, at=NOW - 100)
@@ -390,9 +471,9 @@ class RenderTests(unittest.TestCase):
         team, quit_ = recent_results([_team_finished(), forfeit])[::-1]
         self.assertEqual((team.winners, team.losers, team.score), (("C", "D"), ("A", "B"), "3–2"))
         self.assertEqual((team.mode, team.teams, team.deltas), ("Versus 2v2", "MTL vs TOR", ""))  # deltas differ
-        self.assertIn("**C, D** 3–2 A, B", render_results([team]))
+        self.assertEqual(render_results([team]), "### ✅ Recent results\n**C & D** 3–2 A & B")
         self.assertEqual(quit_.finished, int(NOW - 100 - 900))  # no claims: the start time
-        self.assertIn("Alpha left the game", render_results([quit_]))
+        self.assertEqual(render_results([quit_]), "### ✅ Recent results\n**Bravo** 1–0 Alpha (forfeit)")
 
     def test_only_confirmed_two_sided_results_newest_first(self) -> None:
         disputed = {**_finished(1), "result": {"status": "disputed"}}
@@ -435,7 +516,7 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(lobbies[0]["code"], "AB12C")
         self.assertEqual([m["id"] for m in history], [1, 2])
         self.assertEqual(seen[2][:2], ("POST", "/api/history"))
-        self.assertEqual(json.loads(seen[2][2]), {"limit": 40, "teams": True})
+        self.assertEqual(json.loads(seen[2][2]), {"limit": 100, "teams": True})
 
     def test_server_error_raises(self) -> None:
         async def run() -> None:
@@ -482,13 +563,17 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         container = _container(view)
         self.assertEqual(container.accent_colour, 0x23A55A)
         text = _text(view)
-        for part in ("## 🟢 Overtime is online", f"updated <t:{int(NOW)}:R>", "### 🏒 On the ice",
-                     "### 🚪 Open lobbies", "### ✅ Recent results", "### 🏆 Leaderboard",
-                     "-# Checks every minute · web API only"):
+        for part in ("## 🟢 Overtime is online", "📅 **1** game played today", "### 🏒 On the ice",
+                     "### 🚪 Open lobbies", "### ✅ Recent results", "### 🏆 Leaderboard", "### ⭐ This week"):
             self.assertIn(part, text)
+        self.assertTrue(text.endswith(f"\n-# Updated <t:{int(NOW)}:R>"))
+        self.assertNotIn("web API only", text)
         buttons = [i for i in view.walk_children() if isinstance(i, discord.ui.Button)]
         self.assertEqual([(b.label, b.url) for b in buttons], [("Full leaderboard", "https://example.com/board")])
-        self.assertEqual(sum(isinstance(i, discord.ui.Separator) for i in view.walk_children()), 3)
+        separators = [i for i in view.walk_children() if isinstance(i, discord.ui.Separator)]
+        # A divider between the five sections; a blank gap between "On the ice" and "Open lobbies".
+        self.assertEqual([s.visible for s in separators], [True, False, True, True, True])
+        self.assertTrue(all(s.spacing is discord.SeparatorSpacing.large for s in separators))
         self.assertEqual(self._saved()["message_id"], 1001)
         self.assertEqual(self._saved()["layout"], LAYOUT_VERSION)
         self.assertEqual(self._saved()["status"], STATE_UP)
@@ -500,7 +585,7 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         self.client.history_data = [_match(live=180), _finished()]  # same game, a minute later
         await cog.tick()
         self.assertEqual(len(self.channel.edits), 1)
-        self.assertIn(f"updated <t:{int(NOW) + 60}:R>", _text(self.channel.edits[0][1]))
+        self.assertIn(f"-# Updated <t:{int(NOW) + 60}:R>", _text(self.channel.edits[0][1]))
 
     async def test_fast_checks_edit_on_change_or_after_a_minute(self) -> None:
         cog = self._cog(interval=30)
@@ -607,18 +692,18 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         self.client.history_data = httpx.ReadTimeout("slow")
         self.clock.now += 60
         await cog.tick()
-        self.assertIn("Alpha", "\n".join(cog.render(checked_at=None).blocks))  # one miss keeps the last data
+        self.assertIn("Alpha", cog.render(checked_at=None).blocks[1][0])  # one miss keeps the last data
         self.clock.now += 60
         await cog.tick()
-        header, live, *_ = cog.render(checked_at=None).blocks
-        self.assertIn("**–** games on the ice · **1** lobby open", header)
+        (header,), (live, waiting), *_ = cog.render(checked_at=None).blocks
+        self.assertIn("**–** live games · **1** lobby · **–** online\n📅 **–** games played today", header)
         self.assertIn("Live games come back", live)
         self.assertNotIn("Alpha", live)
-        self.assertIn("Host", live)
+        self.assertIn("Host", waiting)
         self.client.history_data = [_match()]
         self.clock.now += 60
         await cog.tick()
-        self.assertIn("Alpha", cog.render(checked_at=None).blocks[1])
+        self.assertIn("Alpha", cog.render(checked_at=None).blocks[1][0])
 
     async def test_discord_error_shows_in_status_line(self) -> None:
         cog = self._cog()
@@ -666,7 +751,8 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(text.startswith("### 🏒 On the ice"))
         self.assertIn("### ✅ Recent results", text)
         self.assertNotIn("Leaderboard", text)
-        self.assertIn(f"-# Updated <t:{int(NOW)}:R> · checks every minute", text)  # no header: the footer says it
+        self.assertTrue(text.endswith(f"\n-# Updated <t:{int(NOW)}:R>"))
+        self.assertNotIn("This week", text)  # highlights belong to the board
         self.assertFalse(any(isinstance(i, discord.ui.Button) for i in view.walk_children()))
 
     async def test_no_results_section_without_results(self) -> None:
@@ -694,6 +780,22 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(view.content_length(), TEXT_BUDGET)
         self.assertLessEqual(view.total_children_count, 40)
         self.assertIn("more games", _text(view))
+
+    async def test_long_panel_drops_highlights_then_cuts_parts(self) -> None:
+        cog = self._cog()
+        await cog.tick()
+        full = cog.render(checked_at=NOW)
+        self.assertEqual(full.blocks[-1][0].splitlines()[0], "### ⭐ This week")
+        with patch("market_digest_bot.helper.live_status.TEXT_BUDGET", full.text_length() - 1):
+            smaller = cog.render(checked_at=NOW)
+        self.assertLess(smaller.text_length(), full.text_length())
+        self.assertNotIn("This week", "\n".join(part for block in smaller.blocks for part in block))
+        with patch("market_digest_bot.helper.live_status.TEXT_BUDGET", 500):
+            cut = cog.render(checked_at=NOW)  # past every fallback: each part is cut to its share
+        parts = [part for block in cut.blocks for part in block]
+        self.assertTrue(all(isinstance(block, tuple) for block in cut.blocks))
+        self.assertTrue(all(isinstance(part, str) and len(part) <= 200 for part in parts))
+        self.assertTrue(cut.blocks[-1][0].startswith("### 🏆 Leaderboard") and cut.blocks[-1][0].endswith("…"))
 
     async def test_saved_state_survives_restart_and_resets_on_new_channel(self) -> None:
         cog = self._cog()
@@ -821,10 +923,24 @@ class BuildViewTests(unittest.TestCase):
     def test_view_has_no_timeout_and_no_callbacks(self) -> None:
         from market_digest_bot.helper.live_status import Panel
 
-        view = build_view(Panel(0x23A55A, ("a", "b"), "https://example.com/board", "-# f"))
+        view = build_view(Panel(0x23A55A, (("a",), ("b", "c")), "https://example.com/board", "-# f"))
         self.assertIsNone(view.timeout)
         self.assertFalse(view.is_dispatchable())
-        self.assertEqual(_text(view), "a\nb\n-# f")
+        self.assertEqual(_text(view), "a\nb\nc\n-# f")
+
+    def test_sections_get_dividers_and_parts_get_blank_gaps(self) -> None:
+        from market_digest_bot.helper.live_status import Panel
+
+        view = build_view(Panel(0x23A55A, (("a",), ("b", "c"), ("d",)), None, "-# f"))
+        kinds = [
+            ("text", item.content) if isinstance(item, discord.ui.TextDisplay) else ("gap", item.visible, item.spacing)
+            for item in _container(view).children
+        ]
+        large = discord.SeparatorSpacing.large
+        self.assertEqual(kinds, [
+            ("text", "a"), ("gap", True, large), ("text", "b"), ("gap", False, large), ("text", "c"),
+            ("gap", True, large), ("text", "d"), ("text", "-# f"),
+        ])
 
 
 class BootTests(unittest.IsolatedAsyncioTestCase):
@@ -858,6 +974,7 @@ class BootTests(unittest.IsolatedAsyncioTestCase):
                 config = HelperConfig.from_env()
             self.assertEqual(config.status_channel_id, CHANNEL_ID)
             self.assertEqual(config.status_extras, ("presence", "channel_dot"))
+            self.assertEqual(config.status_timezone, "Europe/Bratislava")
             bot = HelperBot(config)
             # Card text is player-chosen and, unlike embeds, could ping: the bot-wide default must block it.
             self.assertFalse(bot.allowed_mentions.everyone or bot.allowed_mentions.roles or bot.allowed_mentions.users)
@@ -927,6 +1044,17 @@ class ConfigTests(unittest.TestCase):
         ):
             with self.subTest(env=env), self.assertRaises(ConfigError):
                 self._parse(env)
+
+    def test_timezone_default_and_bad_value(self) -> None:
+        def parse(env: dict[str, str]) -> str:
+            with patch.dict(os.environ, env, clear=True):
+                return parse_status_timezone()
+
+        self.assertEqual(parse({}), "Europe/Bratislava")
+        self.assertEqual(parse({"HELPER_STATUS_TIMEZONE": " America/Toronto "}), "America/Toronto")
+        for bad in ("Mars/Olympus", "../etc/passwd"):
+            with self.subTest(bad=bad), self.assertRaises(ConfigError):
+                parse({"HELPER_STATUS_TIMEZONE": bad})
 
 
 if __name__ == "__main__":

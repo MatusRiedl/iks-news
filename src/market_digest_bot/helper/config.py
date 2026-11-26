@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import load_dotenv
 
@@ -26,6 +27,8 @@ STATUS_EXTRAS = ("presence", "channel_dot")
 DEFAULT_STATUS_EXTRAS = ("presence",)
 DEFAULT_STATUS_INTERVAL_SECONDS = 60
 MIN_STATUS_INTERVAL_SECONDS = 30
+# "Games played today" on the panel counts from midnight in this zone.
+DEFAULT_STATUS_TIMEZONE = "Europe/Bratislava"
 
 
 def load_helper_env() -> None:
@@ -53,6 +56,7 @@ class HelperConfig:
     status_interval_seconds: int = DEFAULT_STATUS_INTERVAL_SECONDS
     status_panels: tuple[str, ...] = STATUS_PANELS
     status_extras: tuple[str, ...] = DEFAULT_STATUS_EXTRAS
+    status_timezone: str = DEFAULT_STATUS_TIMEZONE
 
     @classmethod
     def from_env(cls) -> "HelperConfig":
@@ -111,6 +115,7 @@ class HelperConfig:
             status_interval_seconds=status_interval_seconds,
             status_panels=status_panels,
             status_extras=status_extras,
+            status_timezone=parse_status_timezone(),
         )
 
 
@@ -140,6 +145,16 @@ def parse_status_settings() -> tuple[int | None, str | None, int, tuple[str, ...
     panels = _parse_choices("HELPER_STATUS_PANELS", STATUS_PANELS, STATUS_PANELS, allow_none=False)
     extras = _parse_choices("HELPER_STATUS_EXTRAS", STATUS_EXTRAS, DEFAULT_STATUS_EXTRAS, allow_none=True)
     return channel_id, url, interval, panels, extras
+
+
+def parse_status_timezone() -> str:
+    """HELPER_STATUS_TIMEZONE, an IANA zone name such as Europe/Bratislava."""
+    name = os.getenv("HELPER_STATUS_TIMEZONE", "").strip() or DEFAULT_STATUS_TIMEZONE
+    try:
+        ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise ConfigError(f"HELPER_STATUS_TIMEZONE `{name}` is not a known time zone (e.g. Europe/Bratislava).") from exc
+    return name
 
 
 def _parse_choices(

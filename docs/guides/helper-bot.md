@@ -105,16 +105,20 @@ Each answer gets all four windows of the current channel and the 7- and 30-day w
 
 This feature is optional and is off by default. It keeps one message up to date in a read-only channel, using data from an Overtime game server's public web API (`/api/board`, `/api/lobbies/all` and `POST /api/history`). It needs no server credentials.
 
-The message is a single card (Discord layout components), with a coloured edge that follows the status. Its sections, top to bottom:
+The message is a single card (Discord layout components), with a coloured edge that follows the status. Its sections, top to bottom, are split by dividers with extra space around them:
 
-- **Status:** "Overtime is online" (🟢), "partly answering" (🟠) or "unreachable" (🔴), how long it has been in that state, and counts of games on the ice, open lobbies and ranked players. It checks only the web API, not the game or relay ports.
-- **Live:** games on the ice (players, mode, length and style, when they started) and open lobbies (host, mode, seats, code, when they opened, and "Host is in a game" when the host is playing). Up to 5 of each, then "+N more". The game sends no score while a match is played, so no score is shown. Names come from the app's routes, so players hidden on the web board still appear here.
-- **Recent results:** the last 3 confirmed results from the same history call: winner, score, mode, teams and rating changes when the whole side shares one value, and who left when a game was forfeited. Disputed and unconfirmed games are skipped. Names show as they do under Live, so hidden players appear here too.
-- **Leaderboard:** the top 10 from `/api/board` grouped by tier, with medals for the top 3, W–L, a 🔥 for win streaks of 3 or more, and the week's highlights. Players hidden on the web board show as "Hidden player", the same as on the web board. The same player can therefore appear by name under "Live" and as "Hidden player" in the top 10. A "Full leaderboard" button links to `{HELPER_OVERTIME_URL}/board`.
+- **Status:** "Overtime is online" (🟢), "partly answering" (🟠) or "unreachable" (🔴), then counts of live games, open lobbies and players online (on the ice plus in open lobbies; a lobby host who is also in a game counts once), and the number of games played today. "Today" starts at midnight in `HELPER_STATUS_TIMEZONE`. It counts finished games (confirmed, disputed or waiting for a report) from the same history call, so it shows "100+" when all 100 matches it returns are from today. It checks only the web API, not the game or relay ports.
+- **On the ice:** one entry per live game, a blank line apart: the sides in bold, then the mode and when it started. A side with more than 3 players shows the first 3 and "+N". Up to 5 games, then "+N more". The game sends no score while a match is played, so no score is shown. Names come from the app's routes, so players hidden on the web board still appear here.
+- **Open lobbies:** one line each: host, mode, seats and code. Up to 5, then "+N more". Left out when no lobby is open.
+- **Recent results:** the last 3 confirmed results, one line each: winners in bold, the score, losers, and "(forfeit)" when someone left, since a forfeit is recorded with a fixed score. Disputed and unconfirmed games are skipped. Names show as they do under On the ice, so hidden players appear here too.
+- **Leaderboard:** the top 10 from `/api/board`: medal or number, rating, name, W–L and a 🔥 for win streaks of 3 or more. Players still in placement games are marked ▫️. Players hidden on the web board show as "Hidden player", the same as on the web board. The same player can therefore appear by name under "On the ice" and as "Hidden player" in the top 10.
+- **This week:** the board's highlights (📈 climber, 🔥 hot streak, 💥 upset, 🏃 most active). Shown with the leaderboard and left out when there are none.
+
+A "Full leaderboard" button links to `{HELPER_OVERTIME_URL}/board`, and the footer shows when the card was last updated.
 
 When the content is too long for Discord's 4000-character limit, the bot shows fewer live rows, results and highlights until it fits.
 
-**Updates.** The bot checks the API every `HELPER_STATUS_INTERVAL_SECONDS` and edits the message once a minute, so "updated …" stays current, and at once when something changes. Times are Discord timestamps, so "started 12 minutes ago" keeps counting between edits. Discord limits edits to messages older than an hour (error 30046). If that happens, the bot posts a fresh message, deletes the old one, and for the next hour edits only when something changes or every 10 minutes.
+**Updates.** The bot checks the API every `HELPER_STATUS_INTERVAL_SECONDS` and edits the message once a minute, so the "Updated …" footer stays current, and at once when something changes. Times are Discord timestamps, so "started 12 minutes ago" keeps counting between edits. Discord limits edits to messages older than an hour (error 30046). If that happens, the bot posts a fresh message, deletes the old one, and for the next hour edits only when something changes or every 10 minutes.
 
 **Failures.** After a single failed request the last good data stays up. If a source fails twice in a row, its live section says the server isn't answering and its count shows "–". The leaderboard is the exception: it keeps its last version, marked "Not updated since …". The status turns 🟠 or 🔴 only after two failed checks in a row. The message ID, layout version and status are kept in `DATA_DIR/helper/live_status.json`. If the message is deleted, the bot posts a new one on the next check. An old embed panel is replaced the same way: the bot posts the card first and deletes the old message only after the post succeeds.
 
@@ -129,8 +133,9 @@ Setup:
 2. In `.env.helper`, set `HELPER_STATUS_CHANNEL_ID` and `HELPER_OVERTIME_URL` (the server's base URL). Set both or neither. The channel must be in a `HELPER_GUILD_IDS` server.
 3. Optional settings:
    - `HELPER_STATUS_INTERVAL_SECONDS`: default 60, minimum 30.
-   - `HELPER_STATUS_PANELS`: any of `status,live,results,board`. They always appear in that order. Without `status`, the footer shows when the card was updated.
+   - `HELPER_STATUS_PANELS`: any of `status,live,results,board`. They always appear in that order. "This week" comes with `board`.
    - `HELPER_STATUS_EXTRAS`: any of `presence,channel_dot`, or `none`. Default `presence`.
+   - `HELPER_STATUS_TIMEZONE`: where "games played today" starts counting at midnight. Default `Europe/Bratislava`.
 4. Restart the bot. `/helper_status` shows the panel's state. The owner's `/status_panel_repost` deletes the message, posts a fresh one and turns the panel (and the channel dot) back on after a permission fix.
 
 ## Setup checklist
