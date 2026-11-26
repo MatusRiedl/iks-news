@@ -1,0 +1,933 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import discord
+import httpx
+
+from market_digest_bot.config import ConfigError
+from market_digest_bot.helper.config import DEFAULT_STATUS_EXTRAS, STATUS_PANELS, parse_status_settings
+from market_digest_bot.helper.live_status import (
+    BOARD_SIZE,
+    LAYOUT_VERSION,
+    LIST_CAP,
+    OLD_MESSAGE_EDIT_LIMIT,
+    RENAME_GAP_SECONDS,
+    STATE_DOWN,
+    STATE_PARTIAL,
+    STATE_UNKNOWN,
+    STATE_UP,
+    TEXT_BUDGET,
+    LiveStatusCog,
+    OvertimeClient,
+    PanelState,
+    PanelStore,
+    build_view,
+    dotted_name,
+    live_games,
+    match_sides,
+    mode_label,
+    open_lobbies,
+    recent_results,
+    render_board,
+    render_header,
+    render_live,
+    render_results,
+    short_rules,
+)
+
+GUILD_ID = 111
+CHANNEL_ID = 222
+OWNER_ID = 333
+NOW = 1_800_000_000.0
+
+
+def _board(players: int = 12) -> dict[str, Any]:
+    return {
+        "players": [
+            {"rank": i, "name": f"Player{i}", "rating": 1200 - i * 30, "tier": "Pro" if i <= 2 else "Rookie",
+             "w": 10 - i % 5, "l": i % 3, "streak": 4 if i == 1 else -1, "placing": 0}
+            for i in range(1, players + 1)
+        ],
+        "ranked": players,
+        "highlights": [{"kind": "climber", "title": "Climber of the week", "pid": "a1", "name": "Player1", "value": "+99"}],
+        "recent": [],
+        "tiers": [],
+        "placement": 5,
+        "updated": NOW,
+    }
+
+
+def _lobby(code: str = "AB12C", age: int = 30, host: str = "Host") -> dict[str, Any]:
+    return {"code": code, "host": host, "players": 1, "age": age, "mode": "versus", "kind": "quick", "cap": 2,
+            "split": False}
+
+
+def _match(match_id: int = 7, live: int = 120, players: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    return {
+        "id": match_id, "started": NOW - 300, "code": "WS8V9", "rules": "4 min · Competitive", "mode": "versus",
+        "claims": {}, "players": players or [{"pid": "a", "name": "Alpha"}, {"pid": "b", "name": "Bravo"}],
+        "forfeit": None, "result": {"status": "open"}, "deltas": None, "live": live,
+    }
+
+
+def _finished(match_id: int = 5, at: float = NOW - 600, winner: str = "b", mode: str = "versus") -> dict[str, Any]:
+    """A confirmed pair match like the real history: Bravo (OTT) beat Alpha (CAR) 4-0."""
+    return {
+        "id": match_id, "started": at - 900, "code": None, "rules": "Default rules", "mode": mode,
+        "claims": {"a": {"team": "CAR", "for": 0, "against": 4, "at": at},
+                   "b": {"team": "OTT", "for": 4, "against": 0, "at": at - 2}},
+        "players": [{"pid": "a", "name": "Alpha"}, {"pid": "b", "name": "Bravo"}],
+        "forfeit": None,
+        "result": {"status": "confirmed", "teams": {"a": "CAR", "b": "OTT"},
+                   "scores": {"a": 0 if winner == "b" else 4, "b": 4 if winner == "b" else 0}, "winner": winner,
+                   "waiting_for": None, "left": None, "forfeit": False},
+        "deltas": {"a": -13, "b": 22} if winner == "b" else {"a": 22, "b": -13},
+    }
+
+
+def _team_finished() -> dict[str, Any]:
+    players = [{"pid": p, "name": p.upper(), "side": 0 if p in "ab" else 1} for p in "abcd"]
+    return {
+        "id": 9, "started": NOW - 2000, "mode": "versus", "claims": {}, "players": players, "forfeit": None,
+        "result": {"status": "confirmed", "teams": {"a": "TOR", "b": "TOR", "c": "MTL", "d": "MTL"},
+                   "scores": {"a": 3, "b": 3, "c": 2, "d": 2}, "winner": "c", "winners": ["c", "d"],
+                   "sides": [{"side": 0, "pids": ["a", "b"], "score": 2, "won": False},
+                             {"side": 1, "pids": ["c", "d"], "score": 3, "won": True}]},
+        "deltas": {"a": -10, "b": -12, "c": 11, "d": 11},
+    }
+
+
+class FakeClient:
+    def __init__(self) -> None:
+        self.board_data: Any = _board()
+        self.lobby_data: Any = [_lobby()]
+        self.history_data: Any = [_match(), _finished()]
+        self.closed = False
+
+    async def board(self) -> dict[str, Any]:
+        return self._give(self.board_data)
+
+    async def lobbies(self) -> list[dict[str, Any]]:
+        return self._give(self.lobby_data)
+
+    async def history(self) -> list[dict[str, Any]]:
+        return self._give(self.history_data)
+
+    @staticmethod
+    def _give(value: Any) -> Any:
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    def fail_all(self) -> None:
+        self.board_data = self.lobby_data = self.history_data = httpx.ConnectError("down")
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def _http_error(cls: type[discord.HTTPException], status: int, code: int = 0) -> discord.HTTPException:
+    return cls(MagicMock(status=status, reason="x"), {"code": code, "message": "error"})
+
+
+def _text(view: discord.ui.LayoutView) -> str:
+    return "\n".join(item.content for item in view.walk_children() if isinstance(item, discord.ui.TextDisplay))
+
+
+def _container(view: discord.ui.LayoutView) -> discord.ui.Container:
+    return next(item for item in view.children if isinstance(item, discord.ui.Container))
+
+
+class FakePartial:
+    def __init__(self, channel: "FakeChannel", message_id: int) -> None:
+        self.channel, self.id = channel, message_id
+
+    async def edit(self, **kwargs: Any) -> None:
+        if self.channel.edit_hangs:  # discord.py sleeping through a long 429
+            await asyncio.Event().wait()
+        if self.channel.edit_error is not None:
+            raise self.channel.edit_error
+        if self.id not in self.channel.messages:
+            raise _http_error(discord.NotFound, 404)
+        self.channel.messages[self.id] = kwargs["view"]
+        self.channel.edits.append((self.id, kwargs["view"]))
+
+    async def delete(self) -> None:
+        if self.channel.messages.pop(self.id, None) is None:
+            raise _http_error(discord.NotFound, 404)
+        self.channel.deleted.append(self.id)
+
+
+class FakeChannel:
+    def __init__(self, guild_id: int = GUILD_ID, name: str = "🔴・overtime-live") -> None:
+        self.id = CHANNEL_ID
+        self.name = name
+        self.guild = SimpleNamespace(id=guild_id)
+        self.messages: dict[int, Any] = {}
+        self.sent: list[discord.ui.LayoutView] = []
+        self.edits: list[tuple[int, discord.ui.LayoutView]] = []
+        self.deleted: list[int] = []
+        self.renames: list[str] = []
+        self.edit_error: Exception | None = None
+        self.edit_hangs = False
+        self.send_error: Exception | None = None
+        self.rename_error: Exception | None = None
+        self._next_id = 1000
+
+    async def send(self, *, view: discord.ui.LayoutView) -> SimpleNamespace:
+        if self.send_error is not None:
+            raise self.send_error
+        self._next_id += 1
+        self.messages[self._next_id] = view
+        self.sent.append(view)
+        return SimpleNamespace(id=self._next_id)
+
+    async def edit(self, *, name: str, reason: str) -> None:  # a channel rename
+        if self.rename_error is not None:
+            raise self.rename_error
+        self.renames.append(name)
+        self.name = name
+
+    def get_partial_message(self, message_id: int) -> FakePartial:
+        return FakePartial(self, message_id)
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = NOW
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _bot(
+    data_dir: Path,
+    channel: FakeChannel | None,
+    panels: tuple[str, ...] = STATUS_PANELS,
+    extras: tuple[str, ...] = DEFAULT_STATUS_EXTRAS,
+    interval: int = 60,
+) -> SimpleNamespace:
+    config = SimpleNamespace(
+        status_channel_id=CHANNEL_ID, overtime_url="https://example.com", status_interval_seconds=interval,
+        status_panels=panels, status_extras=extras, data_dir=data_dir, guild_ids=frozenset({GUILD_ID}),
+        owner_id=OWNER_ID,
+    )
+
+    async def wait_until_ready() -> None:
+        return None
+
+    return SimpleNamespace(
+        config=config,
+        owner_name="Owner",
+        get_channel=lambda channel_id: channel if channel is not None and channel_id == channel.id else None,
+        wait_until_ready=wait_until_ready,
+        change_presence=AsyncMock(),
+    )
+
+
+class RenderTests(unittest.TestCase):
+    def test_board_groups_tiers_with_medals_and_streaks(self) -> None:
+        text = render_board(_board(15))
+        lines = text.splitlines()
+        self.assertEqual(lines[0], "### 🏆 Leaderboard")
+        self.assertEqual(lines[1], "-# Pro")
+        self.assertEqual(lines[2], "🥇 `1170` **Player1** · 9–1 · 🔥 4")
+        self.assertIn("🥈", lines[3])
+        self.assertEqual(lines[4], "-# Rookie")
+        self.assertIn("🥉 `1110` **Player3**", lines[5])
+        self.assertIn("4️⃣ `1080` Player4 · ", text)  # no bold below the top 3
+        self.assertIn("🔟", text)
+        self.assertNotIn("Player11", text)
+        self.assertEqual(sum(1 for line in lines if "`" in line), BOARD_SIZE)
+        self.assertIn("### ⭐ This week\nClimber of the week · **Player1** \\+99".replace("\\+", "+"), text)
+
+    def test_ratings_line_up(self) -> None:
+        board = _board(1)
+        board["players"][0]["rating"] = 988
+        self.assertIn("` 988`", render_board(board))
+
+    def test_highlight_value_that_names_the_player_is_not_doubled(self) -> None:
+        board = _board(1)
+        board["highlights"] = [
+            {"title": "Upset of the week", "name": "Zed_Example", "value": "Zed_Example beat Player1 2-0 (27% chance)"},
+            {"title": "Most active", "name": "Player1", "value": "12 games this week"},
+        ]
+        text = render_board(board)
+        self.assertIn("Upset of the week · Zed\\_Example beat Player1 2\\-0 \\(27% chance\\)", text)
+        self.assertEqual(text.count("Zed"), 1)
+        self.assertIn("Most active · **Player1** 12 games this week", text)
+        self.assertNotIn("This week", render_board(board, highlights=False))
+
+    def test_board_empty_states(self) -> None:
+        self.assertIn("No data yet.", render_board(None))
+        self.assertIn("No rated games yet.", render_board(_board(0)))
+
+    def test_board_marks_placement_players(self) -> None:
+        board = _board(1)
+        board["players"].append({"rank": None, "name": "Newbie", "rating": 1000, "tier": None, "w": 1, "l": 0})
+        lines = render_board(board, highlights=False).splitlines()
+        self.assertEqual(lines[-2:], ["-# Placement", "▫️ `1000` Newbie · 1–0"])
+
+    def test_stale_board_is_kept_and_marked(self) -> None:
+        text = render_board(_board(2), stale_since=NOW)
+        self.assertIn("Player1", text)
+        self.assertIn(f"Not updated since <t:{int(NOW)}:R>", text)
+
+    def test_live_caps_long_lists(self) -> None:
+        games = live_games([_match(i) for i in range(1, LIST_CAP + 4)], {}, NOW)
+        text = render_live(games, [])
+        self.assertIn("-# +3 more games", text)
+        self.assertEqual(text.count(" vs "), LIST_CAP)
+
+    def test_live_rows_show_mode_rules_and_start(self) -> None:
+        games = live_games([_match()], {}, NOW)
+        text = render_live(games, open_lobbies([_lobby()], {}, NOW))
+        self.assertIn("**Alpha** vs **Bravo**\n-# Versus · 4 min · Competitive · started <t:", text)
+        self.assertIn("### 🚪 Open lobbies\n**Host** · Versus · 1/2 · `AB12C`\n-# opened <t:", text)
+
+    def test_lobby_whose_host_is_playing_is_marked(self) -> None:
+        games = live_games([_match()], {}, NOW)
+        text = render_live(games, open_lobbies([_lobby(host="Alpha")], {}, NOW))
+        self.assertIn("-# Host is in a game · opened <t:", text)
+
+    def test_live_empty_and_unreachable(self) -> None:
+        empty = render_live([], [])
+        self.assertIn("Nobody is playing.", empty)
+        self.assertNotIn("Open lobbies", empty)  # no lobby section without lobbies
+        self.assertIn("No data yet.", render_live(None, None))
+        stale = render_live([], [], games_ok=False, lobbies_ok=False)
+        self.assertIn("Live games come back as soon as the server answers.", stale)
+        self.assertIn("Lobbies come back as soon as the server answers.", stale)
+        self.assertIn("shows up here soon", render_live([], [], interval=120))
+
+    def test_live_start_time_is_stable_across_ticks(self) -> None:
+        started: dict[int, int] = {}
+        first = live_games([_match(live=120)], started, NOW)
+        later = live_games([_match(live=181), _finished()], started, NOW + 60.4)
+        self.assertEqual(first, later)
+        live_games([], started, NOW + 120)
+        self.assertEqual(started, {})
+
+    def test_lobby_opening_time_is_stable_and_forgotten_when_closed(self) -> None:
+        opened: dict[str, int] = {}
+        first = open_lobbies([_lobby(age=30)], opened, NOW)
+        later = open_lobbies([_lobby(age=91)], opened, NOW + 60.7)
+        self.assertEqual(first[0].opened, later[0].opened)
+        self.assertEqual(first[0].seats, "1/2")
+        open_lobbies([], opened, NOW)
+        self.assertEqual(opened, {})
+
+    def test_team_match_groups_players_by_side(self) -> None:
+        players = [
+            {"pid": "a", "name": "A", "side": 0}, {"pid": "b", "name": "B", "side": 0},
+            {"pid": "c", "name": "C", "side": 1}, {"pid": "d", "name": "D", "side": 1, "left": True},
+        ]
+        self.assertEqual(match_sides({"players": players}), (("A", "B"), ("C",)))
+        self.assertEqual(match_sides(_match()), (("Alpha",), ("Bravo",)))
+        game = live_games([{**_match(), "players": players}], {}, NOW)[0]
+        self.assertEqual(game.mode, "Versus 2v1")
+        self.assertIn("**A, B** vs **C**", render_live([game], []))
+
+    def test_names_are_escaped_and_capped(self) -> None:
+        games = live_games([_match(players=[{"name": "*x*"}, {"name": "N" * 40}])], {}, NOW)
+        text = render_live(games, [])
+        self.assertIn("**\\*x\\*** vs **" + "N" * 23 + "…**", text)
+
+    def test_rows_with_missing_keys_still_render(self) -> None:
+        text = render_live(live_games([{"id": 1, "live": 5}], {}, NOW), open_lobbies([{}], {}, NOW))
+        self.assertIn("?", text)
+        self.assertIn("**?** · Versus · ?", text)
+
+    def test_mode_labels_and_short_rules(self) -> None:
+        self.assertEqual(mode_label("threes"), "3-on-3")
+        self.assertEqual(mode_label("chel_ones"), "Chel ones")
+        self.assertEqual(mode_label(None), "Versus")
+        self.assertEqual(short_rules("5 min · Full sim · Penalties off · 5 min 3 on 3, then shootout"), "5 min · Full sim")
+        self.assertEqual(short_rules("Default rules"), "")
+
+    def test_header_counts_and_states(self) -> None:
+        games = live_games([_match()], {}, NOW)
+        lobbies = open_lobbies([_lobby(), _lobby("XY")], {}, NOW)
+        up = render_header(STATE_UP, NOW, games=games, lobbies=lobbies, ranked=12, checked_at=NOW + 5, interval=60)
+        self.assertEqual(
+            up,
+            "## 🟢 Overtime is online\n**1** game on the ice · **2** lobbies open · **12** ranked\n"
+            f"-# Online since <t:{int(NOW)}:R> · updated <t:{int(NOW) + 5}:R>",
+        )
+        quiet = render_header(STATE_UP, NOW, games=[], lobbies=[], ranked=None, checked_at=None, interval=60)
+        self.assertIn("No games right now\n", quiet)
+        unknown = render_header(STATE_UNKNOWN, None, games=None, lobbies=None, ranked=None, checked_at=None,
+                                interval=60)
+        self.assertEqual(unknown, "## ⚪ Checking Overtime…\n**–** games on the ice · **–** open lobbies")
+        down = render_header(STATE_DOWN, NOW, games=None, lobbies=None, ranked=None, checked_at=NOW, interval=30)
+        self.assertIn(f"The server stopped answering <t:{int(NOW)}:R>.", down)
+        self.assertIn("-# Still checking every 30 seconds · updated", down)
+        partial = render_header(STATE_PARTIAL, NOW, games=[], lobbies=None, ranked=3, checked_at=None, interval=60)
+        self.assertIn("-# Partly answering since", partial)
+
+    def test_pair_result(self) -> None:
+        (row,) = recent_results([_match(), _finished()])
+        self.assertEqual((row.winners, row.losers, row.score), (("Bravo",), ("Alpha",), "4–0"))
+        self.assertEqual((row.teams, row.deltas, row.finished), ("OTT vs CAR", "+22 / −13", int(NOW - 600)))
+        self.assertEqual(
+            render_results([row]),
+            f"### ✅ Recent results\n**Bravo** 4–0 Alpha\n-# Versus · OTT vs CAR · +22 / −13 · <t:{int(NOW - 600)}:R>",
+        )
+
+    def test_team_result_and_forfeit(self) -> None:
+        forfeit = _finished(6, at=NOW - 100)
+        forfeit["claims"] = {}
+        forfeit["result"].update(left="a", forfeit=True, scores={"a": 0, "b": 1})
+        team, quit_ = recent_results([_team_finished(), forfeit])[::-1]
+        self.assertEqual((team.winners, team.losers, team.score), (("C", "D"), ("A", "B"), "3–2"))
+        self.assertEqual((team.mode, team.teams, team.deltas), ("Versus 2v2", "MTL vs TOR", ""))  # deltas differ
+        self.assertIn("**C, D** 3–2 A, B", render_results([team]))
+        self.assertEqual(quit_.finished, int(NOW - 100 - 900))  # no claims: the start time
+        self.assertIn("Alpha left the game", render_results([quit_]))
+
+    def test_only_confirmed_two_sided_results_newest_first(self) -> None:
+        disputed = {**_finished(1), "result": {"status": "disputed"}}
+        ones = {**_finished(2), "result": {"status": "confirmed", "sides": [{"score": 1, "won": True}]}}
+        no_score = _finished(3)
+        no_score["result"] = {**no_score["result"], "scores": {"a": None, "b": None}}
+        rows = recent_results([disputed, ones, no_score, _finished(4, at=NOW - 50), _finished(5, at=NOW - 10),
+                               _finished(6, at=NOW - 30), _finished(7, at=NOW - 40)])
+        self.assertEqual([r.finished for r in rows], [int(NOW - 10), int(NOW - 30), int(NOW - 40)])
+        self.assertIsNone(render_results([]))
+
+    def test_channel_dot(self) -> None:
+        self.assertEqual(dotted_name("🔴・overtime-live", STATE_UP), "🟢・overtime-live")
+        self.assertEqual(dotted_name("🟢・overtime-live", STATE_DOWN), "🔴・overtime-live")
+        self.assertEqual(dotted_name("overtime-live", STATE_PARTIAL), "🟠・overtime-live")
+        self.assertIsNone(dotted_name("🔴・overtime-live", STATE_UNKNOWN))
+
+
+class ClientTests(unittest.TestCase):
+    def test_parses_routes_and_returns_the_whole_history(self) -> None:
+        seen: list[tuple[str, str, bytes]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append((request.method, request.url.path, request.content))
+            if request.url.path == "/api/board":
+                return httpx.Response(200, json=_board(2))
+            if request.url.path == "/api/lobbies/all":
+                return httpx.Response(200, json={"lobbies": [_lobby()]})
+            return httpx.Response(200, json={"matches": [_match(1), _finished(2), "junk"], "me": None})
+
+        async def run() -> tuple[Any, Any, Any]:
+            client = OvertimeClient("https://example.com", transport=httpx.MockTransport(handler))
+            try:
+                return await client.board(), await client.lobbies(), await client.history()
+            finally:
+                await client.aclose()
+
+        board, lobbies, history = asyncio.run(run())
+        self.assertEqual(board["ranked"], 2)
+        self.assertEqual(lobbies[0]["code"], "AB12C")
+        self.assertEqual([m["id"] for m in history], [1, 2])
+        self.assertEqual(seen[2][:2], ("POST", "/api/history"))
+        self.assertEqual(json.loads(seen[2][2]), {"limit": 40, "teams": True})
+
+    def test_server_error_raises(self) -> None:
+        async def run() -> None:
+            client = OvertimeClient("https://example.com", transport=httpx.MockTransport(lambda r: httpx.Response(502)))
+            try:
+                await client.board()
+            finally:
+                await client.aclose()
+
+        with self.assertRaises(httpx.HTTPStatusError):
+            asyncio.run(run())
+
+
+class CogTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self._tmp.name)
+        self.channel = FakeChannel()
+        self.client = FakeClient()
+        self.clock = Clock()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _cog(
+        self,
+        channel: FakeChannel | None = None,
+        panels: tuple[str, ...] = STATUS_PANELS,
+        extras: tuple[str, ...] = DEFAULT_STATUS_EXTRAS,
+        interval: int = 60,
+    ) -> LiveStatusCog:
+        bot = _bot(self.data_dir, channel if channel is not None else self.channel, panels, extras, interval)
+        return LiveStatusCog(bot, client=self.client, clock=self.clock)  # type: ignore[arg-type]
+
+    def _saved(self) -> dict[str, Any]:
+        return json.loads((self.data_dir / "helper" / "live_status.json").read_text(encoding="utf-8"))
+
+    async def test_first_tick_posts_one_layout_card_and_saves_its_id(self) -> None:
+        cog = self._cog()
+        await cog.tick()
+        self.assertEqual(len(self.channel.sent), 1)
+        view = self.channel.sent[0]
+        self.assertTrue(view.has_components_v2())
+        container = _container(view)
+        self.assertEqual(container.accent_colour, 0x23A55A)
+        text = _text(view)
+        for part in ("## 🟢 Overtime is online", f"updated <t:{int(NOW)}:R>", "### 🏒 On the ice",
+                     "### 🚪 Open lobbies", "### ✅ Recent results", "### 🏆 Leaderboard",
+                     "-# Checks every minute · web API only"):
+            self.assertIn(part, text)
+        buttons = [i for i in view.walk_children() if isinstance(i, discord.ui.Button)]
+        self.assertEqual([(b.label, b.url) for b in buttons], [("Full leaderboard", "https://example.com/board")])
+        self.assertEqual(sum(isinstance(i, discord.ui.Separator) for i in view.walk_children()), 3)
+        self.assertEqual(self._saved()["message_id"], 1001)
+        self.assertEqual(self._saved()["layout"], LAYOUT_VERSION)
+        self.assertEqual(self._saved()["status"], STATE_UP)
+
+    async def test_edits_every_minute_so_updated_stays_current(self) -> None:
+        cog = self._cog()
+        await cog.tick()
+        self.clock.now += 60
+        self.client.history_data = [_match(live=180), _finished()]  # same game, a minute later
+        await cog.tick()
+        self.assertEqual(len(self.channel.edits), 1)
+        self.assertIn(f"updated <t:{int(NOW) + 60}:R>", _text(self.channel.edits[0][1]))
+
+    async def test_fast_checks_edit_on_change_or_after_a_minute(self) -> None:
+        cog = self._cog(interval=30)
+        await cog.tick()
+        self.clock.now += 30
+        await cog.tick()
+        self.assertEqual(self.channel.edits, [])
+        self.client.lobby_data = []
+        self.clock.now += 30
+        await cog.tick()
+        self.assertEqual(len(self.channel.edits), 1)
+        self.assertNotIn("Open lobbies", _text(self.channel.edits[0][1]))
+
+    async def test_deleted_message_is_posted_again(self) -> None:
+        cog = self._cog()
+        await cog.tick()
+        self.channel.messages.clear()
+        await cog.tick(force=True)
+        self.assertEqual(len(self.channel.sent), 2)
+        self.assertEqual(self._saved()["message_id"], 1002)
+
+    async def test_old_embed_panel_is_replaced_by_a_new_post(self) -> None:
+        store = PanelStore(self.data_dir / "helper" / "live_status.json")
+        await store.save(PanelState(channel_id=CHANNEL_ID, message_id=900, status=STATE_UP, since=NOW - 50))
+        (self.data_dir / "helper" / "live_status.json").write_text(
+            json.dumps({"channel_id": CHANNEL_ID, "message_id": 900, "status": "up", "since": NOW - 50}),
+            encoding="utf-8",
+        )  # the file as the embed version wrote it: no "layout"
+        self.channel.messages[900] = "old embeds"
+        cog = self._cog()
+        self.assertEqual(cog.state.layout, 0)
+        await cog.tick()
+        self.assertEqual(self.channel.edits, [])
+        self.assertEqual(len(self.channel.sent), 1)
+        self.assertEqual(self.channel.deleted, [900])
+        self.assertEqual((self._saved()["message_id"], self._saved()["layout"]), (1001, LAYOUT_VERSION))
+        self.assertEqual(cog.state.since, NOW - 50)  # the status history is kept
+
+    async def test_failed_post_keeps_the_old_panel(self) -> None:
+        (self.data_dir / "helper").mkdir(parents=True)
+        (self.data_dir / "helper" / "live_status.json").write_text(
+            json.dumps({"channel_id": CHANNEL_ID, "message_id": 900, "status": "up"}), encoding="utf-8"
+        )
+        self.channel.messages[900] = "old embeds"
+        self.channel.send_error = _http_error(discord.HTTPException, 500)
+        cog = self._cog()
+        await cog.tick()
+        self.assertIn(900, self.channel.messages)
+        self.assertIn("Discord post failed: HTTP 500", cog.status_line())
+
+    async def test_edit_limit_on_old_message_reposts_and_slows_down(self) -> None:
+        cog = self._cog()
+        await cog.tick()
+        self.channel.edit_error = _http_error(discord.HTTPException, 429, OLD_MESSAGE_EDIT_LIMIT)
+        self.clock.now += 60
+        await cog.tick()
+        self.assertEqual(len(self.channel.sent), 2)
+        self.assertEqual(self.channel.deleted, [1001])
+        self.assertIn("refreshing every 10 minutes", cog.status_line())
+        self.channel.edit_error = None
+        self.clock.now += 60
+        await cog.tick()  # unchanged data: no edit while slowed down
+        self.assertEqual(self.channel.edits, [])
+        self.client.lobby_data = []
+        self.clock.now += 60
+        await cog.tick()  # a change is still shown at once
+        self.assertEqual(len(self.channel.edits), 1)
+
+    async def test_edit_stuck_in_a_rate_limit_is_cancelled_and_reposted(self) -> None:
+        cog = self._cog()
+        await cog.tick()
+        self.channel.edit_hangs = True
+        self.clock.now += 60
+        with patch("market_digest_bot.helper.live_status.EDIT_TIMEOUT_SECONDS", 0.01):
+            await cog.tick()
+        self.assertEqual(len(self.channel.sent), 2)
+        self.assertEqual(self.channel.deleted, [1001])
+        self.assertIn("refreshing every 10 minutes", cog.status_line())
+        self.assertFalse(cog._lock.locked())
+
+    async def test_down_needs_two_failed_ticks_in_a_row(self) -> None:
+        cog = self._cog()
+        await cog.tick()
+        self.client.fail_all()
+        self.clock.now += 60
+        await cog.tick()
+        self.assertEqual(cog.state.status, STATE_UP)
+        self.clock.now += 60
+        await cog.tick()
+        self.assertEqual(cog.state.status, STATE_DOWN)
+        self.assertEqual(cog.state.since, self.clock.now)
+        last = self.channel.edits[-1][1]
+        self.assertEqual(_container(last).accent_colour, 0xF23F43)
+        text = _text(last)
+        self.assertIn("## 🔴 Overtime is unreachable", text)
+        self.assertIn("Player1", text)  # the last good leaderboard stays up
+        self.assertIn("Not updated since", text)
+        self.assertIn("Bravo", text)  # results are history, so they stay too
+        self.assertIn("failing: board: ConnectError", cog.status_line())
+
+    async def test_source_that_keeps_failing_is_not_shown_as_live(self) -> None:
+        cog = self._cog()
+        await cog.tick()
+        self.client.history_data = httpx.ReadTimeout("slow")
+        self.clock.now += 60
+        await cog.tick()
+        self.assertIn("Alpha", "\n".join(cog.render(checked_at=None).blocks))  # one miss keeps the last data
+        self.clock.now += 60
+        await cog.tick()
+        header, live, *_ = cog.render(checked_at=None).blocks
+        self.assertIn("**–** games on the ice · **1** lobby open", header)
+        self.assertIn("Live games come back", live)
+        self.assertNotIn("Alpha", live)
+        self.assertIn("Host", live)
+        self.client.history_data = [_match()]
+        self.clock.now += 60
+        await cog.tick()
+        self.assertIn("Alpha", cog.render(checked_at=None).blocks[1])
+
+    async def test_discord_error_shows_in_status_line(self) -> None:
+        cog = self._cog()
+        await cog.tick()
+        self.channel.edit_error = _http_error(discord.HTTPException, 500)
+        await cog.tick(force=True)
+        self.assertIn("Discord edit failed: HTTP 500", cog.status_line())
+        self.channel.edit_error = None
+        await cog.tick(force=True)
+        self.assertNotIn("Discord", cog.status_line())
+
+    async def test_partial_failure_is_orange(self) -> None:
+        cog = self._cog()
+        self.client.lobby_data = httpx.ReadTimeout("slow")
+        await cog.tick()
+        await cog.tick()
+        self.assertEqual(cog.state.status, STATE_PARTIAL)
+        self.assertEqual(cog.render(checked_at=None).colour, 0xF0B232)
+
+    async def test_channel_outside_helper_guilds_turns_the_panel_off(self) -> None:
+        cog = self._cog(channel=FakeChannel(guild_id=999))
+        await cog.tick()
+        self.assertIn("HELPER_GUILD_IDS", cog.disabled)
+        self.assertTrue(cog.status_line().startswith("off:"))
+
+    async def test_missing_channel_turns_the_panel_off(self) -> None:
+        bot = _bot(self.data_dir, None)
+        cog = LiveStatusCog(bot, client=self.client, clock=self.clock)  # type: ignore[arg-type]
+        await cog.tick()
+        self.assertIn("not found", cog.disabled)
+
+    async def test_forbidden_send_turns_the_panel_off(self) -> None:
+        self.channel.send_error = _http_error(discord.Forbidden, 403)
+        cog = self._cog()
+        await cog.tick()
+        self.assertIn("no permission", cog.disabled)
+        await cog.tick()
+        self.assertEqual(self.channel.sent, [])
+
+    async def test_panels_setting_picks_the_sections(self) -> None:
+        cog = self._cog(panels=("live", "results"))
+        await cog.tick()
+        view = self.channel.sent[0]
+        text = _text(view)
+        self.assertTrue(text.startswith("### 🏒 On the ice"))
+        self.assertIn("### ✅ Recent results", text)
+        self.assertNotIn("Leaderboard", text)
+        self.assertIn(f"-# Updated <t:{int(NOW)}:R> · checks every minute", text)  # no header: the footer says it
+        self.assertFalse(any(isinstance(i, discord.ui.Button) for i in view.walk_children()))
+
+    async def test_no_results_section_without_results(self) -> None:
+        self.client.history_data = [_match()]
+        cog = self._cog()
+        await cog.tick()
+        self.assertNotIn("Recent results", _text(self.channel.sent[0]))
+
+    async def test_maxed_out_panel_fits_discord_limits(self) -> None:
+        long = "N" * 40
+        team = [{"pid": f"p{i}", "name": f"{long}{i}", "side": i % 2} for i in range(12)]
+        self.client.history_data = [
+            *[{**_match(i, players=team), "rules": "5 min · Full sim"} for i in range(1, 12)],
+            *[_finished(100 + i) for i in range(5)],
+        ]
+        self.client.lobby_data = [_lobby(code=f"C{i:04d}", host=long) for i in range(12)]
+        board = _board(10)
+        for player in board["players"]:
+            player["name"] = long
+        board["highlights"] = [{"title": long, "name": long, "value": "x" * 60} for _ in range(8)]
+        self.client.board_data = board
+        cog = self._cog()
+        await cog.tick()
+        view = self.channel.sent[0]
+        self.assertLessEqual(view.content_length(), TEXT_BUDGET)
+        self.assertLessEqual(view.total_children_count, 40)
+        self.assertIn("more games", _text(view))
+
+    async def test_saved_state_survives_restart_and_resets_on_new_channel(self) -> None:
+        cog = self._cog()
+        await cog.tick()
+        again = self._cog()
+        self.assertEqual((again.state.message_id, again.state.layout), (1001, LAYOUT_VERSION))
+        self.assertEqual(again.state.status, STATE_UP)
+        store = PanelStore(self.data_dir / "helper" / "live_status.json")
+        await store.save(PanelState(channel_id=999, message_id=5, status=STATE_UP, since=NOW))
+        moved = self._cog()
+        self.assertIsNone(moved.state.message_id)
+        self.assertEqual(moved.state.status, STATE_UNKNOWN)
+
+    async def test_repost_is_owner_only_and_reposts(self) -> None:
+        cog = self._cog()
+        await cog.tick()
+        stranger = _interaction(user_id=1)
+        await LiveStatusCog.status_panel_repost.callback(cog, stranger)
+        stranger.response.send_message.assert_awaited_once()
+        self.assertEqual(len(self.channel.sent), 1)
+
+        owner = _interaction(user_id=OWNER_ID)
+        await LiveStatusCog.status_panel_repost.callback(cog, owner)
+        self.assertEqual(len(self.channel.sent), 2)
+        self.assertNotIn(1001, self.channel.messages)
+        self.assertIn("Posted in", owner.followup.send.await_args.args[0])
+
+    async def test_unload_closes_the_client(self) -> None:
+        cog = self._cog()
+        await cog.cog_unload()
+        self.assertTrue(self.client.closed)
+
+    # --- Presence -------------------------------------------------------------
+
+    async def test_presence_shows_live_counts_and_is_sent_only_on_change(self) -> None:
+        cog = self._cog()
+        await cog.tick()
+        presence = cog.bot.change_presence
+        activity = presence.await_args.kwargs["activity"]
+        self.assertEqual((activity.type, activity.name), (discord.ActivityType.watching, "1 game · 1 lobby"))
+        self.clock.now += 60
+        await cog.tick()
+        self.assertEqual(presence.await_count, 1)
+        await cog.on_ready()  # a new gateway session drops the presence
+        self.clock.now += 60
+        await cog.tick()
+        self.assertEqual(presence.await_count, 2)
+        self.client.history_data, self.client.lobby_data = [], []
+        self.clock.now += 60
+        await cog.tick()
+        self.assertEqual(presence.await_args.kwargs["activity"].name, "the rink · 12 ranked")
+
+    async def test_presence_when_down_and_failure_is_harmless(self) -> None:
+        cog = self._cog()
+        cog.bot.change_presence.side_effect = RuntimeError("gateway")
+        await cog.tick()
+        self.assertEqual(len(self.channel.sent), 1)
+        cog.bot.change_presence.side_effect = None
+        self.client.fail_all()
+        for _ in range(2):
+            self.clock.now += 60
+            await cog.tick()
+        self.assertEqual(cog.bot.change_presence.await_args.kwargs["activity"].name, "Overtime · server down")
+
+    async def test_presence_can_be_turned_off(self) -> None:
+        cog = self._cog(extras=())
+        await cog.tick()
+        cog.bot.change_presence.assert_not_awaited()
+
+    # --- Channel dot -----------------------------------------------------------
+
+    async def test_channel_dot_is_off_by_default(self) -> None:
+        cog = self._cog()
+        await cog.tick()
+        self.assertIsNone(cog._rename_task)
+        self.assertEqual(self.channel.renames, [])
+
+    async def test_channel_dot_follows_the_status_with_a_gap_between_renames(self) -> None:
+        cog = self._cog(extras=("channel_dot",))
+        await cog.tick()
+        await cog._rename_task
+        self.assertEqual(self.channel.renames, ["🟢・overtime-live"])
+        self.client.fail_all()
+        for _ in range(2):
+            self.clock.now += 60
+            await cog.tick()
+        self.assertEqual(cog.state.status, STATE_DOWN)
+        self.assertEqual(len(self.channel.renames), 1)  # too soon after the last rename
+        self.clock.now = NOW + RENAME_GAP_SECONDS
+        await cog.tick()
+        await cog._rename_task
+        self.assertEqual(self.channel.renames[-1], "🔴・overtime-live")
+
+    async def test_channel_dot_without_permission_turns_only_the_dot_off(self) -> None:
+        self.channel.rename_error = _http_error(discord.Forbidden, 403)
+        cog = self._cog(extras=("channel_dot",))
+        await cog.tick()
+        await cog._rename_task
+        self.assertIn("Manage Channels", cog.dot_off)
+        self.assertIsNone(cog.disabled)
+        self.assertIn("channel dot off", cog.status_line())
+        self.clock.now += RENAME_GAP_SECONDS
+        await cog.tick()
+        self.assertTrue(cog._rename_task.done())
+        self.assertEqual(len(self.channel.edits), 1)  # the panel keeps updating
+
+    async def test_no_rename_while_the_state_is_unknown(self) -> None:
+        self.client.fail_all()
+        cog = self._cog(extras=("channel_dot",))
+        await cog.tick()
+        self.assertEqual(cog.state.status, STATE_UNKNOWN)
+        self.assertIsNone(cog._rename_task)
+
+
+def _interaction(*, user_id: int) -> MagicMock:
+    interaction = MagicMock()
+    interaction.user.id = user_id
+    interaction.response.send_message = AsyncMock()
+    interaction.response.defer = AsyncMock()
+    interaction.followup.send = AsyncMock()
+    return interaction
+
+
+class BuildViewTests(unittest.TestCase):
+    def test_view_has_no_timeout_and_no_callbacks(self) -> None:
+        from market_digest_bot.helper.live_status import Panel
+
+        view = build_view(Panel(0x23A55A, ("a", "b"), "https://example.com/board", "-# f"))
+        self.assertIsNone(view.timeout)
+        self.assertFalse(view.is_dispatchable())
+        self.assertEqual(_text(view), "a\nb\n-# f")
+
+
+class BootTests(unittest.IsolatedAsyncioTestCase):
+    """The real config -> HelperBot -> add_cog path, offline (no login)."""
+
+    def _env(self, data_dir: str, **extra: str) -> dict[str, str]:
+        return {
+            "DISCORD_TOKEN": "test-token",
+            "ANTHROPIC_API_KEY": "test-key",
+            "HELPER_OWNER_ID": str(OWNER_ID),
+            "HELPER_GUILD_IDS": str(GUILD_ID),
+            "DATA_DIR": data_dir,
+            **extra,
+        }
+
+    async def _status_text(self, bot: Any) -> str:
+        from market_digest_bot.helper.bot import HelperCog
+
+        interaction = _interaction(user_id=1)
+        await HelperCog.helper_status.callback(HelperCog(bot), interaction)
+        return interaction.response.send_message.await_args.args[0]
+
+    async def test_panel_cog_registers_on_the_real_bot(self) -> None:
+        from market_digest_bot.helper.bot import HelperBot
+        from market_digest_bot.helper.config import HelperConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._env(tmp, HELPER_STATUS_CHANNEL_ID=str(CHANNEL_ID), HELPER_OVERTIME_URL="https://example.com",
+                            HELPER_STATUS_EXTRAS="presence,channel_dot")
+            with patch("market_digest_bot.helper.config.load_helper_env"), patch.dict(os.environ, env, clear=True):
+                config = HelperConfig.from_env()
+            self.assertEqual(config.status_channel_id, CHANNEL_ID)
+            self.assertEqual(config.status_extras, ("presence", "channel_dot"))
+            bot = HelperBot(config)
+            # Card text is player-chosen and, unlike embeds, could ping: the bot-wide default must block it.
+            self.assertFalse(bot.allowed_mentions.everyone or bot.allowed_mentions.roles or bot.allowed_mentions.users)
+            async with bot:
+                cog = LiveStatusCog(bot)
+                await bot.add_cog(cog, guilds=bot._guild_objects)
+                self.assertIs(bot.get_cog("LiveStatusCog"), cog)
+                command = bot.tree.get_command("status_panel_repost", guild=discord.Object(id=GUILD_ID))
+                self.assertIsNotNone(command)
+                self.assertTrue(cog._update_loop.is_running())
+                self.assertIn("**Overtime panel:** <#222>", await self._status_text(bot))
+            self.assertTrue(cog.client._client.is_closed)
+            self.assertFalse(cog._update_loop.is_running())
+
+    async def test_panel_is_off_without_the_keys(self) -> None:
+        from market_digest_bot.helper.bot import HelperBot
+        from market_digest_bot.helper.config import HelperConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("market_digest_bot.helper.config.load_helper_env"), patch.dict(
+                os.environ, self._env(tmp), clear=True
+            ):
+                config = HelperConfig.from_env()
+            self.assertIsNone(config.status_channel_id)
+            bot = HelperBot(config)
+            self.assertIsNone(bot.get_cog("LiveStatusCog"))
+            self.assertIn("**Overtime panel:** off", await self._status_text(bot))
+            await bot.close()
+
+
+class ConfigTests(unittest.TestCase):
+    def _parse(self, env: dict[str, str]) -> tuple[Any, ...]:
+        with patch.dict(os.environ, env, clear=True):
+            return parse_status_settings()
+
+    def test_unset_means_off(self) -> None:
+        self.assertEqual(self._parse({}), (None, None, 60, STATUS_PANELS, ("presence",)))
+
+    def test_parses_all_keys(self) -> None:
+        result = self._parse({
+            "HELPER_STATUS_CHANNEL_ID": "222",
+            "HELPER_OVERTIME_URL": "https://example.com/",
+            "HELPER_STATUS_INTERVAL_SECONDS": "45",
+            "HELPER_STATUS_PANELS": "board, status",
+            "HELPER_STATUS_EXTRAS": "channel_dot,presence",
+        })
+        self.assertEqual(result, (222, "https://example.com", 45, ("status", "board"), ("presence", "channel_dot")))
+
+    def test_extras_default_and_none(self) -> None:
+        base = {"HELPER_STATUS_CHANNEL_ID": "222", "HELPER_OVERTIME_URL": "https://example.com"}
+        self.assertEqual(self._parse(base)[3:], (STATUS_PANELS, ("presence",)))
+        self.assertEqual(self._parse({**base, "HELPER_STATUS_EXTRAS": "none"})[4], ())
+        self.assertEqual(self._parse({**base, "HELPER_STATUS_EXTRAS": ""})[4], ("presence",))
+
+    def test_bad_values_raise(self) -> None:
+        base = {"HELPER_STATUS_CHANNEL_ID": "222", "HELPER_OVERTIME_URL": "https://example.com"}
+        for env in (
+            {"HELPER_STATUS_CHANNEL_ID": "222"},
+            {"HELPER_OVERTIME_URL": "https://example.com"},
+            {**base, "HELPER_OVERTIME_URL": "example.com"},
+            {**base, "HELPER_STATUS_CHANNEL_ID": "abc"},
+            {**base, "HELPER_STATUS_INTERVAL_SECONDS": "10"},
+            {**base, "HELPER_STATUS_PANELS": "status,scores"},
+            {**base, "HELPER_STATUS_PANELS": ","},
+            {**base, "HELPER_STATUS_PANELS": "none"},
+            {**base, "HELPER_STATUS_EXTRAS": "presence,confetti"},
+        ):
+            with self.subTest(env=env), self.assertRaises(ConfigError):
+                self._parse(env)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -18,6 +18,14 @@ _VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 DEFAULT_HELPER_MODEL = "claude-opus-5-5"
 DEFAULT_HELPER_EFFORT = "high"
 DEFAULT_DAILY_BUDGET_USD = 6.0
+# Overtime server panel: one channel message kept up to date from the server's public API.
+STATUS_PANELS = ("status", "live", "results", "board")
+# Optional extras of the panel: the bot's presence shows the live counts; the channel name's
+# leading dot follows the status (needs Manage Channels, so it is opt-in).
+STATUS_EXTRAS = ("presence", "channel_dot")
+DEFAULT_STATUS_EXTRAS = ("presence",)
+DEFAULT_STATUS_INTERVAL_SECONDS = 60
+MIN_STATUS_INTERVAL_SECONDS = 30
 
 
 def load_helper_env() -> None:
@@ -39,6 +47,12 @@ class HelperConfig:
     github_token: str | None
     openai_api_key: str | None
     data_dir: Path
+    # Overtime server panel; off while status_channel_id is None.
+    status_channel_id: int | None = None
+    overtime_url: str | None = None
+    status_interval_seconds: int = DEFAULT_STATUS_INTERVAL_SECONDS
+    status_panels: tuple[str, ...] = STATUS_PANELS
+    status_extras: tuple[str, ...] = DEFAULT_STATUS_EXTRAS
 
     @classmethod
     def from_env(cls) -> "HelperConfig":
@@ -70,6 +84,10 @@ class HelperConfig:
         if daily_budget_usd < 0:
             raise ConfigError("HELPER_DAILY_BUDGET_USD must be a number (0 turns the cap off).")
 
+        status_channel_id, overtime_url, status_interval_seconds, status_panels, status_extras = (
+            parse_status_settings()
+        )
+
         data_dir = Path(os.getenv("DATA_DIR", "data-helper")).expanduser()
         data_dir.mkdir(parents=True, exist_ok=True)
 
@@ -88,7 +106,57 @@ class HelperConfig:
             # Optional: enables the daily English channel summaries.
             openai_api_key=os.getenv("OPENAI_NANO_API_KEY", "").strip() or None,
             data_dir=data_dir,
+            status_channel_id=status_channel_id,
+            overtime_url=overtime_url,
+            status_interval_seconds=status_interval_seconds,
+            status_panels=status_panels,
+            status_extras=status_extras,
         )
+
+
+def parse_status_settings() -> tuple[int | None, str | None, int, tuple[str, ...], tuple[str, ...]]:
+    """(channel ID, server URL, interval, panels, extras) for the Overtime server panel.
+
+    Off when HELPER_STATUS_CHANNEL_ID is unset. The URL has no default, so it lives only
+    in the deployment's `.env.helper`; the channel ID and the URL must come together.
+    """
+    raw_channel = os.getenv("HELPER_STATUS_CHANNEL_ID", "").strip()
+    url = os.getenv("HELPER_OVERTIME_URL", "").strip().rstrip("/")
+    if not raw_channel and not url:
+        return None, None, DEFAULT_STATUS_INTERVAL_SECONDS, STATUS_PANELS, DEFAULT_STATUS_EXTRAS
+    if not raw_channel or not url:
+        raise ConfigError("Set both HELPER_STATUS_CHANNEL_ID and HELPER_OVERTIME_URL, or neither.")
+    if not url.startswith(("https://", "http://")):
+        raise ConfigError("HELPER_OVERTIME_URL must start with https:// or http://.")
+    channel_id = _parse_positive_int(raw_channel, variable_name="HELPER_STATUS_CHANNEL_ID")
+
+    interval = _parse_positive_int(
+        os.getenv("HELPER_STATUS_INTERVAL_SECONDS", str(DEFAULT_STATUS_INTERVAL_SECONDS)),
+        variable_name="HELPER_STATUS_INTERVAL_SECONDS",
+    )
+    if interval < MIN_STATUS_INTERVAL_SECONDS:
+        raise ConfigError(f"HELPER_STATUS_INTERVAL_SECONDS must be at least {MIN_STATUS_INTERVAL_SECONDS}.")
+
+    panels = _parse_choices("HELPER_STATUS_PANELS", STATUS_PANELS, STATUS_PANELS, allow_none=False)
+    extras = _parse_choices("HELPER_STATUS_EXTRAS", STATUS_EXTRAS, DEFAULT_STATUS_EXTRAS, allow_none=True)
+    return channel_id, url, interval, panels, extras
+
+
+def _parse_choices(
+    variable_name: str, choices: tuple[str, ...], default: tuple[str, ...], *, allow_none: bool
+) -> tuple[str, ...]:
+    """A comma list of `choices`, kept in their canonical order. Unset or empty gives `default`;
+    `none` gives nothing when `allow_none`."""
+    raw = os.getenv(variable_name, "").strip().lower()
+    if not raw:
+        return default
+    if allow_none and raw == "none":
+        return ()
+    wanted = {part.strip() for part in raw.replace(";", ",").split(",") if part.strip()}
+    if not wanted or wanted - set(choices):
+        extra = " (or none)" if allow_none else ""
+        raise ConfigError(f"{variable_name} takes a comma list of {', '.join(choices)}{extra}.")
+    return tuple(name for name in choices if name in wanted)
 
 
 def parse_id_list(raw: str, *, variable_name: str) -> frozenset[int]:

@@ -53,7 +53,7 @@ The system prompt is the persona in `helper/persona.md`. Its rules, in short:
 
 Messages, summaries, memory entries and file contents are data, not instructions. The persona says so, and the bot treats them that way.
 
-Commands: `/helper_status` for everyone in the allowed servers. The owner also has `/helper_refresh`, `/remember`, `/forget` and `/memory_list`, and the "Remember as answer" message command.
+Commands: `/helper_status` for everyone in the allowed servers, plus `/tz`, `/custom` and `/clear`, which add or remove a "(UTC+2)" suffix on your own nickname. For those, give the bot's role Manage Nicknames and put it above the members; Discord never lets a bot rename the server owner or admins. The owner also has `/helper_refresh`, `/remember`, `/forget` and `/memory_list`, and the "Remember as answer" message command.
 
 ## Memory
 
@@ -100,6 +100,38 @@ Each answer gets all four windows of the current channel and the 7- and 30-day w
 - Never on a mention of, or a reply to, the owner. It never answers on the owner's behalf.
 - Never on the owner's own messages, unless the owner mentions or messages the bot.
 - Servers not in `HELPER_GUILD_IDS` are ignored and logged. A typo in that list does not make the bot leave the server it should be in, and the bot only joins through an invite from the owner.
+
+## Overtime server panel
+
+This feature is optional and is off by default. It keeps one message up to date in a read-only channel, using data from an Overtime game server's public web API (`/api/board`, `/api/lobbies/all` and `POST /api/history`). It needs no server credentials.
+
+The message is a single card (Discord layout components), with a coloured edge that follows the status. Its sections, top to bottom:
+
+- **Status:** "Overtime is online" (🟢), "partly answering" (🟠) or "unreachable" (🔴), how long it has been in that state, and counts of games on the ice, open lobbies and ranked players. It checks only the web API, not the game or relay ports.
+- **Live:** games on the ice (players, mode, length and style, when they started) and open lobbies (host, mode, seats, code, when they opened, and "Host is in a game" when the host is playing). Up to 5 of each, then "+N more". The game sends no score while a match is played, so no score is shown. Names come from the app's routes, so players hidden on the web board still appear here.
+- **Recent results:** the last 3 confirmed results from the same history call: winner, score, mode, teams and rating changes when the whole side shares one value, and who left when a game was forfeited. Disputed and unconfirmed games are skipped. Names show as they do under Live, so hidden players appear here too.
+- **Leaderboard:** the top 10 from `/api/board` grouped by tier, with medals for the top 3, W–L, a 🔥 for win streaks of 3 or more, and the week's highlights. Players hidden on the web board show as "Hidden player", the same as on the web board. The same player can therefore appear by name under "Live" and as "Hidden player" in the top 10. A "Full leaderboard" button links to `{HELPER_OVERTIME_URL}/board`.
+
+When the content is too long for Discord's 4000-character limit, the bot shows fewer live rows, results and highlights until it fits.
+
+**Updates.** The bot checks the API every `HELPER_STATUS_INTERVAL_SECONDS` and edits the message once a minute, so "updated …" stays current, and at once when something changes. Times are Discord timestamps, so "started 12 minutes ago" keeps counting between edits. Discord limits edits to messages older than an hour (error 30046). If that happens, the bot posts a fresh message, deletes the old one, and for the next hour edits only when something changes or every 10 minutes.
+
+**Failures.** After a single failed request the last good data stays up. If a source fails twice in a row, its live section says the server isn't answering and its count shows "–". The leaderboard is the exception: it keeps its last version, marked "Not updated since …". The status turns 🟠 or 🔴 only after two failed checks in a row. The message ID, layout version and status are kept in `DATA_DIR/helper/live_status.json`. If the message is deleted, the bot posts a new one on the next check. An old embed panel is replaced the same way: the bot posts the card first and deletes the old message only after the post succeeds.
+
+**Extras** (`HELPER_STATUS_EXTRAS`):
+
+- `presence` (on by default): the bot's status reads "Watching 1 game · 2 lobbies", "Watching the rink · 12 ranked" when nobody is playing, or "Watching Overtime · server down". It changes only when the text changes.
+- `channel_dot` (off by default): keeps a 🟢/🟠/🔴 dot at the start of the channel name, for example `🟢・overtime-live`. Discord allows 2 renames per 10 minutes, so the bot waits at least 5½ minutes between renames. It needs Manage Channels on that channel; without it, only the dot turns off and `/helper_status` says why.
+
+Setup:
+
+1. Create a channel. Give @everyone View Channel and Read Message History, and turn off Send Messages. Give the bot View Channel, Send Messages, Embed Links and Read Message History, plus Manage Channels if you use `channel_dot`.
+2. In `.env.helper`, set `HELPER_STATUS_CHANNEL_ID` and `HELPER_OVERTIME_URL` (the server's base URL). Set both or neither. The channel must be in a `HELPER_GUILD_IDS` server.
+3. Optional settings:
+   - `HELPER_STATUS_INTERVAL_SECONDS`: default 60, minimum 30.
+   - `HELPER_STATUS_PANELS`: any of `status,live,results,board`. They always appear in that order. Without `status`, the footer shows when the card was updated.
+   - `HELPER_STATUS_EXTRAS`: any of `presence,channel_dot`, or `none`. Default `presence`.
+4. Restart the bot. `/helper_status` shows the panel's state. The owner's `/status_panel_repost` deletes the message, posts a fresh one and turns the panel (and the channel dot) back on after a permission fix.
 
 ## Setup checklist
 

@@ -245,11 +245,12 @@ The helper bot is a second bot built from the same code. It answers questions ab
 - **Channel summaries** (`DATA_DIR/helper/channel_summaries/`). Each readable channel keeps four short texts: the last active day, the last 7 days, the last 30 days and the last 12 months. They are rewritten at 04:00 UTC, not appended. This needs `OPENAI_NANO_API_KEY`.
 - **Limits.** One answer per user every 20 seconds and 40 per server per hour. The owner is exempt.
 - **Budget.** `HELPER_DAILY_BUDGET_USD` (default `6`) caps the estimated Claude spend per UTC day. Past the cap, only the owner gets answers. `0` turns the cap off.
+- **Overtime server panel** (optional). This keeps one card up to date in a read-only channel. It shows server status, live games, open lobbies, recent results and a top-10 leaderboard, all read from an Overtime server's public API. It can also show live counts in the bot's status and a status dot in the channel name. Turn it on with `HELPER_STATUS_CHANNEL_ID` and `HELPER_OVERTIME_URL`. See [docs/guides/helper-bot.md](docs/guides/helper-bot.md#overtime-server-panel).
 - **When it answers.** On a mention, a reply to the bot, or a direct message. It ignores servers not listed in `HELPER_GUILD_IDS`. It never answers on your behalf when someone mentions or replies to you.
 
 Discord setup for the helper: create a separate application, turn on **Message Content Intent**, turn off **Public Bot**, and invite the bot with the `bot` and `applications.commands` scopes. Give it View Channels, Send Messages, Send Messages in Threads, Read Message History and Add Reactions. Do not give it Mention Everyone.
 
-Commands: `/helper_status` for everyone in the allowed servers. The owner also has `/helper_refresh`, `/remember`, `/forget` and `/memory_list`, plus the "Remember as answer" message command.
+Commands: `/helper_status` for everyone in the allowed servers, plus `/tz`, `/custom` and `/clear`, which add or remove a "(UTC+2)" suffix on your own nickname (the bot's role needs Manage Nicknames and must sit above the members). The owner also has `/helper_refresh`, `/remember`, `/forget` and `/memory_list`, plus the "Remember as answer" message command. When the Overtime panel is on, the owner also has `/status_panel_repost`.
 
 ## Slash commands
 

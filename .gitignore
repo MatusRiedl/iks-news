@@ -17,6 +17,7 @@ data/*
 # Claude Code per-machine files
 .claude/settings.local.json
 .claude/*.lock
+CLAUDE.md
 
 # Local-only config: tracked files ship generic samples, these hold the real thing
 *.local.md
