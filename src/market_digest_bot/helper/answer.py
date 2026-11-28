@@ -6,14 +6,18 @@ transcript, so each round re-reads earlier rounds at the cache price.
 """
 from __future__ import annotations
 
+import dataclasses
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import anthropic
+
 from .. import claude_client
+from .attachments import AttachmentPart, without_images
 from .knowledge import KnowledgeBase, local_or_default
 from .memory import MemoryEntry, MemoryStore, format_entries
 
@@ -26,6 +30,11 @@ MAX_TOOL_ROUNDS = 8
 # max_tokens implies a request could run past its 10-minute timeout.
 MAX_TOKENS = 16_000
 _BUDGET_NOTE = "Tool budget used up. Answer now from what you have, without calling more tools."
+# Question text for messages with no text of their own. Kept out of the memory search,
+# where words like "files" or "message" would only match unrelated answers.
+EMPTY_QUESTION = "(No text. Answer the message this one replies to.)"
+ATTACHMENT_QUESTION = "(No text. Help with what the attached files show.)"
+_PLACEHOLDER_QUESTIONS = frozenset({EMPTY_QUESTION, ATTACHMENT_QUESTION})
 
 
 def _tool(name: str, description: str, properties: dict[str, Any]) -> dict[str, Any]:
@@ -113,6 +122,9 @@ class Question:
     recent_messages: list[str]
     server_history: str | None = None
     replied_to: str | None = None
+    # Files the asker sent, as ready content blocks, and the ones that couldn't be read.
+    attachments: list[AttachmentPart] = field(default_factory=list)
+    attachment_notes: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -139,8 +151,20 @@ def build_user_prompt(question: Question, memory_hits: list[MemoryEntry], *, tod
         parts.append(f'<recent_messages channel="{question.channel_name}">\n{recent}\n</recent_messages>')
     if question.replied_to:
         parts.append(f"<replied_to>\n{question.replied_to}\n</replied_to>")
+    if question.attachment_notes:
+        skipped = "\n".join(f"- {note}" for note in question.attachment_notes)
+        parts.append(f"<attachments_skipped>\n{skipped}\n</attachments_skipped>")
     parts.append(f'<question from="{question.asker}">\n{question.text}\n</question>')
     return "\n\n".join(parts)
+
+
+def build_user_content(question: Question, memory_hits: list[MemoryEntry], *, today: str) -> str | list[dict[str, Any]]:
+    """The prompt text, after the attached files when there are any (files first, as the API docs advise)."""
+    prompt = build_user_prompt(question, memory_hits, today=today)
+    if not question.attachments:
+        return prompt
+    blocks = [block for part in question.attachments for block in part.blocks]
+    return [*blocks, {"type": "text", "text": prompt}]
 
 
 def run_tool(name: str, tool_input: dict[str, Any], *, kb: KnowledgeBase, memory: MemoryStore) -> tuple[str, bool]:
@@ -195,17 +219,15 @@ async def answer_question(
     system = [
         {"type": "text", "text": build_system_prompt(kb, owner_name=owner_name), "cache_control": {"type": "ephemeral"}}
     ]
-    memory_hits = memory.search(question.text + " " + (question.replied_to or ""))
+    asked = "" if question.text in _PLACEHOLDER_QUESTIONS else question.text
+    memory_hits = memory.search(asked + " " + (question.replied_to or ""))
+    today = datetime.now(UTC).date().isoformat()
     messages: list[dict[str, Any]] = [
-        {"role": "user", "content": build_user_prompt(question, memory_hits, today=datetime.now(UTC).date().isoformat())}
+        {"role": "user", "content": build_user_content(question, memory_hits, today=today)}
     ]
 
-    cost = 0.0
-    response = None
-    rounds = 0
-    # One extra request after the budget note, so the model can still answer.
-    for rounds in range(1, MAX_TOOL_ROUNDS + 2):
-        response = await client.beta.messages.create(
+    async def create() -> Any:
+        return await client.beta.messages.create(
             model=model,
             max_tokens=MAX_TOKENS,
             system=system,
@@ -216,6 +238,26 @@ async def answer_question(
             fallbacks="default",
             betas=[claude_client.FALLBACK_BETA],
         )
+
+    cost = 0.0
+    response = None
+    rounds = 0
+    # One extra request after the budget note, so the model can still answer.
+    for rounds in range(1, MAX_TOOL_ROUNDS + 2):
+        try:
+            response = await create()
+        except (anthropic.BadRequestError, anthropic.RequestTooLargeError):
+            # One unreadable screenshot shouldn't sink the answer. Only the first round is
+            # retried: later rounds carry thinking blocks tied to the original first message.
+            if rounds != 1 or not any(part.kind == "image" for part in question.attachments):
+                raise
+            LOGGER.warning("Claude rejected the attached images; retrying without them", exc_info=True)
+            kept, notes = without_images(question.attachments)
+            question = dataclasses.replace(
+                question, attachments=kept, attachment_notes=[*question.attachment_notes, *notes]
+            )
+            messages[0] = {"role": "user", "content": build_user_content(question, memory_hits, today=today)}
+            response = await create()
         usage = response.usage
         round_cost = claude_client.estimate_cost_usd(usage, response.model)
         cost += round_cost

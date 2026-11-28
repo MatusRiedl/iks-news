@@ -25,7 +25,8 @@ from .. import claude_client
 from ..context_summarizer import _call_nano
 from ..storage import atomic_write_json
 from . import channel_summaries
-from .answer import ESCALATE_TOKEN, Question, answer_question
+from .answer import ATTACHMENT_QUESTION, EMPTY_QUESTION, ESCALATE_TOKEN, Question, answer_question
+from .attachments import Attachments, load_attachments, pick_sources, with_attachment_names
 from .config import HelperConfig
 from .discord_text import split_for_discord
 from .knowledge import KnowledgeBase, load_repo_specs
@@ -40,7 +41,6 @@ _READ_CHANNEL_MESSAGES = 50
 _RECENT_MESSAGE_CHARS = 500
 _REPLIED_TO_CHARS = 1500
 _DM_MEMBER_CACHE_SECONDS = 3600.0
-_EMPTY_QUESTION = "(No text. Answer the message this one replies to.)"
 
 
 class Trigger(Enum):
@@ -364,9 +364,7 @@ class HelperBot(commands.Bot):
             # Other bots are noise; the helper's own answers show what was already answered.
             if message.author.bot and (self.user is None or message.author.id != self.user.id):
                 continue
-            content = self._readable(message)
-            if not content and message.attachments:
-                content = f"[attachment: {', '.join(a.filename for a in message.attachments)}]"
+            content = self._line_text(message)
             if content:
                 by_day[message.created_at.date()].append(
                     {
@@ -429,6 +427,10 @@ class HelperBot(commands.Bot):
             bot_role_id=bot_role.id if bot_role else None,
             names={user.id: user.display_name for user in message.mentions},
         )
+
+    def _line_text(self, message: discord.Message, limit: int | None = None) -> str:
+        """Readable text, cut to `limit`, plus the names of any attached files."""
+        return with_attachment_names(self._readable(message)[:limit], message.attachments)
 
     async def _may_use_dm(self, user_id: int) -> bool:
         """DMs are open to the owner and to members of the allowed guilds."""
@@ -552,22 +554,39 @@ class HelperBot(commands.Bot):
         text = self._readable(message)
         replied_to = None
         if reference is not None:
-            replied_to = f"{reference.author.display_name}: {self._readable(reference)}"[:_REPLIED_TO_CHARS]
-        if not text:
-            if replied_to is None:
-                return None
-            text = _EMPTY_QUESTION
+            replied_to = f"{reference.author.display_name}: {self._line_text(reference, _REPLIED_TO_CHARS)}"
 
-        recent: list[str] = []
+        history: list[discord.Message] = []  # newest first
         try:
             async for msg in message.channel.history(limit=RECENT_MESSAGES, before=message):
-                content = self._readable(msg)
-                if content:
-                    stamp = msg.created_at.strftime("%H:%M")
-                    recent.append(f"[{stamp}] {msg.author.display_name}: {content[:_RECENT_MESSAGE_CHARS]}")
+                history.append(msg)
         except discord.HTTPException:
             LOGGER.warning("Could not read recent messages in %s", message.channel.id)
-        recent.reverse()
+        recent: list[str] = []
+        for msg in reversed(history):
+            content = self._line_text(msg, _RECENT_MESSAGE_CHARS)
+            if content:
+                recent.append(f"[{msg.created_at.strftime('%H:%M')}] {msg.author.display_name}: {content}")
+
+        sources = pick_sources(message, reference, history, now=message.created_at)
+        if not text:
+            if message.attachments:
+                text = ATTACHMENT_QUESTION
+            elif replied_to is not None:
+                text = EMPTY_QUESTION
+            elif sources:
+                text = ATTACHMENT_QUESTION
+            else:
+                return None
+        attachments = await load_attachments(sources) if sources else Attachments()
+        if sources:
+            LOGGER.info(
+                "Attachments for %s: %s read, %s skipped %s",
+                message.id,
+                len(attachments.parts),
+                len(attachments.notes),
+                attachments.notes,
+            )
 
         channel_name = getattr(message.channel, "name", None) or "direct message"
         return Question(
@@ -577,6 +596,8 @@ class HelperBot(commands.Bot):
             recent_messages=recent,
             server_history=self._server_history(message),
             replied_to=replied_to,
+            attachments=attachments.parts,
+            attachment_notes=attachments.notes,
         )
 
     def _server_history(self, message: discord.Message) -> str | None:
@@ -598,10 +619,10 @@ class HelperBot(commands.Bot):
         lines: list[str] = []
         try:
             async for msg in target.history(limit=_READ_CHANNEL_MESSAGES):
-                content = self._readable(msg)
+                content = self._line_text(msg, _RECENT_MESSAGE_CHARS)
                 if content:
                     stamp = msg.created_at.strftime("%Y-%m-%d %H:%M")
-                    lines.append(f"[{stamp}] {msg.author.display_name}: {content[:_RECENT_MESSAGE_CHARS]}")
+                    lines.append(f"[{stamp}] {msg.author.display_name}: {content}")
         except discord.HTTPException as exc:
             return f"Could not read #{target.name}: {exc}"
         if not lines:

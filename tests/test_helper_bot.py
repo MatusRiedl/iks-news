@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from market_digest_bot.helper.bot import (
     DailySpend,
+    HelperBot,
     RateLimiter,
     Trigger,
     classify_trigger,
@@ -73,6 +76,76 @@ class ReadableContentTests(unittest.TestCase):
             names={USER: "Jana"},
         )
         self.assertEqual(text, "ask @Jana and @someone in @role")
+
+
+class _History:
+    """Stands in for channel.history(): yields the given messages, newest first."""
+
+    def __init__(self, messages):
+        self._messages = messages
+
+    def __call__(self, **_kwargs):
+        return self
+
+    def __aiter__(self):
+        self._iter = iter(self._messages)
+        return self
+
+    async def __anext__(self):
+        try:
+            return next(self._iter)
+        except StopIteration:
+            raise StopAsyncIteration from None
+
+
+class BuildQuestionTests(unittest.IsolatedAsyncioTestCase):
+    NOW = datetime(2026, 11, 28, 12, 0, tzinfo=UTC)
+
+    def _msg(self, content: str, files=(), *, author_id: int = USER, minutes_ago: float = 0, history=()):
+        return SimpleNamespace(
+            id=1,
+            content=content,
+            author=SimpleNamespace(id=author_id, display_name="Jana", bot=False),
+            attachments=[
+                SimpleNamespace(
+                    filename=name, content_type=None, size=len(data), width=None, height=None,
+                    read=AsyncMock(return_value=data),
+                )
+                for name, data in files
+            ],
+            created_at=self.NOW - timedelta(minutes=minutes_ago),
+            mentions=[],
+            guild=None,
+            channel=SimpleNamespace(id=9, name="help", history=_History(list(history))),
+        )
+
+    async def _build(self, message, reference=None):
+        bot = SimpleNamespace(user=SimpleNamespace(id=BOT), _server_history=lambda _m: None)
+        bot._readable = lambda m: HelperBot._readable(bot, m)
+        bot._line_text = lambda m, limit=None: HelperBot._line_text(bot, m, limit)
+        return await HelperBot._build_question(bot, message, reference)
+
+    async def test_image_only_mention_is_answered(self):
+        question = await self._build(self._msg(f"<@{BOT}>", [("shot.png", b"\x89PNG\r\n\x1a\n0000")]))
+        self.assertIn("attached files", question.text)
+        self.assertEqual([p.kind for p in question.attachments], ["image"])
+
+    async def test_bare_mention_uses_the_askers_recent_file(self):
+        earlier = self._msg("", [("game.log", b"ERROR: no audio device")], minutes_ago=2)
+        question = await self._build(self._msg(f"<@{BOT}>", history=[earlier]))
+        self.assertIn("attached files", question.text)
+        self.assertIn("ERROR: no audio device", question.attachments[0].blocks[0]["text"])
+        self.assertEqual(question.recent_messages, ["[11:58] Jana: [attachment: game.log]"])
+
+    async def test_bare_mention_without_files_is_ignored(self):
+        self.assertIsNone(await self._build(self._msg(f"<@{BOT}>")))
+
+    async def test_reply_without_text_answers_the_replied_message(self):
+        reference = self._msg("my game crashes", [("crash.txt", b"Access violation")], author_id=OTHER)
+        question = await self._build(self._msg(f"<@{BOT}>"), reference)
+        self.assertIn("replies to", question.text)
+        self.assertEqual(question.replied_to, "Jana: my game crashes [attachment: crash.txt]")
+        self.assertEqual(question.attachments[0].name, "crash.txt")
 
 
 class FindChannelTests(unittest.TestCase):

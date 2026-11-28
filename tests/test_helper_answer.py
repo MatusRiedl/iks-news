@@ -6,9 +6,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import anthropic
+import httpx2
+
 from market_digest_bot import claude_client
 from market_digest_bot.helper import answer as answer_module
 from market_digest_bot.helper.answer import MAX_TOOL_ROUNDS, Question, answer_question, run_tool
+from market_digest_bot.helper.attachments import AttachmentPart
 from market_digest_bot.helper.knowledge import KnowledgeBase, RepoSpec
 from market_digest_bot.helper.memory import MemoryStore
 
@@ -24,6 +28,12 @@ def _text_response(text: str, stop: str = "end_turn") -> SimpleNamespace:
 def _tool_response(tool_id: str = "tu_1", name: str = "search_repos", tool_input: dict | None = None) -> SimpleNamespace:
     block = SimpleNamespace(type="tool_use", id=tool_id, name=name, input=tool_input or {"query": "install", "repo": ""})
     return SimpleNamespace(content=[block], stop_reason="tool_use", usage=_USAGE, model="claude-sonnet-5-5")
+
+
+def _bad_request() -> anthropic.BadRequestError:
+    request = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+    response = httpx2.Response(400, request=request)
+    return anthropic.BadRequestError("Could not process image", response=response, body=None)
 
 
 def _client(*responses) -> SimpleNamespace:
@@ -124,6 +134,63 @@ class AnswerQuestionTests(unittest.IsolatedAsyncioTestCase):
     async def test_refusal_raises(self):
         with self.assertRaises(claude_client.ClaudeResponseError):
             await self._ask(_client(_text_response("", stop="refusal")))
+
+    async def test_attachments_go_before_the_question(self):
+        image = AttachmentPart(
+            kind="image",
+            name="shot.png",
+            blocks=[
+                {"type": "text", "text": '<attachment n="1" filename="shot.png" type="image"/>'},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+            ],
+        )
+        log = AttachmentPart(kind="text", name="game.log", blocks=[{"type": "text", "text": "<attachment n=\"2\">x</attachment>"}])
+        self.question.attachments = [image, log]
+        self.question.attachment_notes = ["clip.mp4: file type not supported"]
+        client = _client(_text_response("Update the GPU driver."))
+        await self._ask(client)
+
+        content = client.beta.messages.create.await_args.kwargs["messages"][0]["content"]
+        self.assertEqual([block["type"] for block in content], ["text", "image", "text", "text"])
+        self.assertEqual(content[1]["source"]["media_type"], "image/png")
+        prompt = content[-1]["text"]
+        self.assertIn("<attachments_skipped>\n- clip.mp4: file type not supported\n</attachments_skipped>", prompt)
+        self.assertTrue(prompt.endswith('<question from="Jana">\nHow do I install the demo?\n</question>'))
+
+    async def test_rejected_images_are_retried_without_them(self):
+        image = AttachmentPart(
+            kind="image",
+            name="shot.png",
+            blocks=[
+                {"type": "text", "text": "label"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+            ],
+        )
+        log = AttachmentPart(kind="text", name="game.log", blocks=[{"type": "text", "text": "log body"}])
+        self.question.attachments = [image, log]
+        client = _client(_bad_request(), _text_response("Reinstall."))
+        result = await self._ask(client)
+
+        self.assertEqual(result.text, "Reinstall.")
+        create = client.beta.messages.create
+        self.assertEqual(create.await_count, 2)
+        content = create.await_args.kwargs["messages"][0]["content"]
+        self.assertEqual([block["text"] for block in content[:-1]], ["log body"])
+        self.assertIn("- shot.png: the image couldn't be read", content[-1]["text"])
+        # Only the request that ran is billed.
+        self.assertEqual(len(self.round_costs), 1)
+
+    async def test_placeholder_text_stays_out_of_the_memory_search(self):
+        self.memory.add("Which files do I need?", "Only the installer.", source="manual")
+        self.question.text = answer_module.ATTACHMENT_QUESTION
+        client = _client(_text_response("Update the driver."))
+        await self._ask(client)
+        prompt = client.beta.messages.create.await_args.kwargs["messages"][0]["content"]
+        self.assertNotIn("<owner_answers>", prompt)
+
+    async def test_bad_request_without_images_raises(self):
+        with self.assertRaises(anthropic.BadRequestError):
+            await self._ask(_client(_bad_request()))
 
     async def test_remembered_answers_go_into_the_prompt(self):
         self.memory.add("How do I install the demo?", "Use the new web installer instead.", source="manual")
