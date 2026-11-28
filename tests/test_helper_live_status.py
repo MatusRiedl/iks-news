@@ -28,22 +28,24 @@ from market_digest_bot.helper.live_status import (
     LIST_CAP,
     OLD_MESSAGE_EDIT_LIMIT,
     RENAME_GAP_SECONDS,
+    RESULTS_SHOWN,
     STATE_DOWN,
     STATE_PARTIAL,
     STATE_UNKNOWN,
     STATE_UP,
     TEXT_BUDGET,
+    WEEK_SECONDS,
     LiveStatusCog,
     OvertimeClient,
     PanelState,
     PanelStore,
     build_view,
     dotted_name,
-    games_today,
+    games_played,
     live_games,
+    local_midnight,
     match_sides,
     mode_label,
-    online_count,
     open_lobbies,
     recent_results,
     render_board,
@@ -353,7 +355,7 @@ class RenderTests(unittest.TestCase):
         first = open_lobbies([_lobby(age=30)], opened, NOW)
         later = open_lobbies([_lobby(age=91)], opened, NOW + 60.7)
         self.assertEqual(first[0].opened, later[0].opened)
-        self.assertEqual((first[0].seats, first[0].players), ("1/2", 1))
+        self.assertEqual(first[0].seats, "1/2")
         open_lobbies([], opened, NOW)
         self.assertEqual(opened, {})
 
@@ -393,38 +395,30 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(short_rules("5 min · Full sim · Penalties off · 5 min 3 on 3, then shootout"), "5 min · Full sim")
         self.assertEqual(short_rules("Default rules"), "")
 
-    def test_header_counts(self) -> None:
-        games = live_games([_match()], {}, NOW)
-        lobbies = open_lobbies([_lobby(), _lobby("XY")], {}, NOW)
-        up = render_header(STATE_UP, NOW, games=games, lobbies=lobbies, online=4, today=(12, False), interval=60)
-        self.assertEqual(
-            up,
-            "## 🟢 Overtime is online\n**1** live game · **2** lobbies · **4** online\n📅 **12** games played today",
-        )
-        quiet = render_header(STATE_UP, NOW, games=[], lobbies=[], online=0, today=(1, False), interval=60)
-        self.assertIn("**0** live games · **0** lobbies · **0** online\n📅 **1** game played today", quiet)
-        busy = render_header(STATE_UP, NOW, games=[], lobbies=[], online=0, today=(100, True), interval=60)
-        self.assertIn("📅 **100+** games played today", busy)
+    def test_header_shows_games_played_today_and_this_week(self) -> None:
+        up = render_header(STATE_UP, NOW, today=(12, False), week=(106, False), interval=60)
+        self.assertEqual(up, "## 🟢 Overtime is online\n📅 **12** games played today · **106** this week")
+        one = render_header(STATE_UP, NOW, today=(1, False), week=(1, False), interval=60)
+        self.assertIn("📅 **1** game played today · **1** this week", one)
+        busy = render_header(STATE_UP, NOW, today=(200, True), week=(200, True), interval=60)
+        self.assertIn("📅 **200+** games played today · **200+** this week", busy)
 
     def test_header_states(self) -> None:
-        unknown = render_header(STATE_UNKNOWN, None, games=None, lobbies=None, online=None, today=None, interval=60)
-        self.assertEqual(
-            unknown,
-            "## ⚪ Checking Overtime…\n**–** live games · **–** lobbies · **–** online\n📅 **–** games played today",
-        )
-        down = render_header(STATE_DOWN, NOW, games=None, lobbies=None, online=None, today=None, interval=30)
+        unknown = render_header(STATE_UNKNOWN, None, today=None, week=None, interval=60)
+        self.assertEqual(unknown, "## ⚪ Checking Overtime…\n📅 **–** games played today · **–** this week")
+        down = render_header(STATE_DOWN, NOW, today=None, week=None, interval=30)
         self.assertEqual(
             down,
             f"## 🔴 Overtime is unreachable\nThe server stopped answering <t:{int(NOW)}:R>.\n"
             "-# Still checking every 30 seconds",
         )
-        partial = render_header(STATE_PARTIAL, NOW, games=[], lobbies=None, online=None, today=(3, False),
-                                interval=60)
-        self.assertIn("## 🟠 Overtime is partly answering\n**0** live games · **–** lobbies · **–** online", partial)
+        partial = render_header(STATE_PARTIAL, NOW, today=(3, False), week=(20, False), interval=60)
+        self.assertEqual(partial, "## 🟠 Overtime is partly answering\n📅 **3** games played today · **20** this week")
 
-    def test_games_today_counts_from_local_midnight(self) -> None:
+    def test_games_played_since_local_midnight(self) -> None:
         zone = ZoneInfo("Europe/Bratislava")
         midnight = datetime(2027, 1, 15, tzinfo=zone).timestamp()  # NOW is 09:00 there, 08:00 UTC
+        self.assertEqual(local_midnight(NOW, zone), midnight)
 
         def game(started: float, status: str = "confirmed", **extra: Any) -> dict[str, Any]:
             return {"id": 1, "started": started, "result": {"status": status}, **extra}
@@ -435,34 +429,31 @@ class RenderTests(unittest.TestCase):
             game(midnight + 240, "waiting", live=30),  # still on the ice
             game(midnight - 1), {"id": 2, "result": {"status": "confirmed"}},
         ]
-        self.assertEqual(games_today(matches, NOW, zone), (3, False))
+        self.assertEqual(games_played(matches, midnight), (3, False))
+        self.assertEqual(games_played(matches, NOW - WEEK_SECONDS), (4, False))
 
-    def test_games_today_uses_summer_time(self) -> None:
+    def test_local_midnight_uses_summer_time(self) -> None:
         zone = ZoneInfo("Europe/Bratislava")
         now = datetime(2027, 7, 15, 0, 30, tzinfo=zone).timestamp()  # 22:30 UTC the day before
         late = {"started": datetime(2027, 7, 14, 23, 50, tzinfo=zone).timestamp(), "result": {"status": "confirmed"}}
         early = {"started": datetime(2027, 7, 15, 0, 10, tzinfo=zone).timestamp(), "result": {"status": "confirmed"}}
-        self.assertEqual(games_today([late, early], now, zone), (1, False))
+        self.assertEqual(games_played([late, early], local_midnight(now, zone)), (1, False))
 
-    def test_games_today_is_capped_only_when_the_whole_page_is_today(self) -> None:
-        zone = ZoneInfo("Europe/Bratislava")
-        today = {"started": NOW - 60, "result": {"status": "confirmed"}}
-        yesterday = {"started": NOW - 86_400, "result": {"status": "confirmed"}}
-        self.assertEqual(games_today([today] * 3, NOW, zone, limit=3), (3, True))
-        self.assertEqual(games_today([today, today, yesterday], NOW, zone, limit=3), (2, False))
-        self.assertEqual(games_today([today] * 2, NOW, zone, limit=3), (2, False))
-
-    def test_online_count_does_not_count_a_playing_host_twice(self) -> None:
-        games = live_games([_match()], {}, NOW)  # Alpha vs Bravo
-        lobbies = open_lobbies([_lobby(host="Alpha"), {**_lobby("XY", host="Host"), "players": 2}], {}, NOW)
-        self.assertEqual(online_count(games, lobbies), 4)
-        self.assertEqual(online_count([], []), 0)
+    def test_games_played_is_capped_only_when_the_whole_page_is_in_range(self) -> None:
+        recent = {"started": NOW - 60, "result": {"status": "confirmed"}}
+        old = {"started": NOW - 8 * 86_400, "result": {"status": "confirmed"}}
+        week = NOW - WEEK_SECONDS
+        self.assertEqual(games_played([recent] * 3, week, limit=3), (3, True))
+        self.assertEqual(games_played([recent, recent, old], week, limit=3), (2, False))
+        self.assertEqual(games_played([recent] * 2, week, limit=3), (2, False))
 
     def test_pair_result(self) -> None:
         (row,) = recent_results([_match(), _finished()])
         self.assertEqual((row.winners, row.losers, row.score), (("Bravo",), ("Alpha",), "4–0"))
         self.assertEqual((row.teams, row.deltas, row.finished), ("OTT vs CAR", "+22 / −13", int(NOW - 600)))
-        self.assertEqual(render_results([row]), "### ✅ Recent results\n**Bravo** 4–0 Alpha")
+        self.assertEqual(
+            render_results([row]), f"### ✅ Recent results\n**Bravo** 4–0 Alpha · <t:{int(NOW - 600)}:R>"
+        )
 
     def test_team_result_and_forfeit(self) -> None:
         forfeit = _finished(6, at=NOW - 100)
@@ -471,18 +462,26 @@ class RenderTests(unittest.TestCase):
         team, quit_ = recent_results([_team_finished(), forfeit])[::-1]
         self.assertEqual((team.winners, team.losers, team.score), (("C", "D"), ("A", "B"), "3–2"))
         self.assertEqual((team.mode, team.teams, team.deltas), ("Versus 2v2", "MTL vs TOR", ""))  # deltas differ
-        self.assertEqual(render_results([team]), "### ✅ Recent results\n**C & D** 3–2 A & B")
+        self.assertIn("\n**C & D** 3–2 A & B · <t:", render_results([team]))
         self.assertEqual(quit_.finished, int(NOW - 100 - 900))  # no claims: the start time
-        self.assertEqual(render_results([quit_]), "### ✅ Recent results\n**Bravo** 1–0 Alpha (forfeit)")
+        self.assertEqual(
+            render_results([quit_]), f"### ✅ Recent results\n**Bravo** 1–0 Alpha (forfeit) · <t:{quit_.finished}:R>"
+        )
+
+    def test_result_without_a_time_has_no_timestamp(self) -> None:
+        (row,) = recent_results([{**_finished(), "claims": {}, "started": None}])
+        self.assertEqual(row.finished, 0)
+        self.assertEqual(render_results([row]), "### ✅ Recent results\n**Bravo** 4–0 Alpha")
 
     def test_only_confirmed_two_sided_results_newest_first(self) -> None:
         disputed = {**_finished(1), "result": {"status": "disputed"}}
         ones = {**_finished(2), "result": {"status": "confirmed", "sides": [{"score": 1, "won": True}]}}
         no_score = _finished(3)
         no_score["result"] = {**no_score["result"], "scores": {"a": None, "b": None}}
-        rows = recent_results([disputed, ones, no_score, _finished(4, at=NOW - 50), _finished(5, at=NOW - 10),
-                               _finished(6, at=NOW - 30), _finished(7, at=NOW - 40)])
-        self.assertEqual([r.finished for r in rows], [int(NOW - 10), int(NOW - 30), int(NOW - 40)])
+        valid = [_finished(10 + i, at=NOW - 10 * (i + 1)) for i in range(RESULTS_SHOWN + 1)]
+        rows = recent_results([disputed, ones, no_score, *valid[::-1]])
+        self.assertEqual([r.finished for r in rows], [int(NOW - 10 * (i + 1)) for i in range(RESULTS_SHOWN)])
+        self.assertEqual(RESULTS_SHOWN, 6)
         self.assertIsNone(render_results([]))
 
     def test_channel_dot(self) -> None:
@@ -516,7 +515,7 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(lobbies[0]["code"], "AB12C")
         self.assertEqual([m["id"] for m in history], [1, 2])
         self.assertEqual(seen[2][:2], ("POST", "/api/history"))
-        self.assertEqual(json.loads(seen[2][2]), {"limit": 100, "teams": True})
+        self.assertEqual(json.loads(seen[2][2]), {"limit": 200, "teams": True})
 
     def test_server_error_raises(self) -> None:
         async def run() -> None:
@@ -563,7 +562,7 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         container = _container(view)
         self.assertEqual(container.accent_colour, 0x23A55A)
         text = _text(view)
-        for part in ("## 🟢 Overtime is online", "📅 **1** game played today", "### 🏒 On the ice",
+        for part in ("## 🟢 Overtime is online", "📅 **1** game played today · **1** this week", "### 🏒 On the ice",
                      "### 🚪 Open lobbies", "### ✅ Recent results", "### 🏆 Leaderboard", "### ⭐ This week"):
             self.assertIn(part, text)
         self.assertTrue(text.endswith(f"\n-# Updated <t:{int(NOW)}:R>"))
@@ -696,7 +695,7 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         self.clock.now += 60
         await cog.tick()
         (header,), (live, waiting), *_ = cog.render(checked_at=None).blocks
-        self.assertIn("**–** live games · **1** lobby · **–** online\n📅 **–** games played today", header)
+        self.assertTrue(header.endswith("📅 **–** games played today · **–** this week"))
         self.assertIn("Live games come back", live)
         self.assertNotIn("Alpha", live)
         self.assertIn("Host", waiting)
@@ -764,9 +763,13 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
     async def test_maxed_out_panel_fits_discord_limits(self) -> None:
         long = "N" * 40
         team = [{"pid": f"p{i}", "name": f"{long}{i}", "side": i % 2} for i in range(12)]
+        sides = [{"side": s, "pids": [p["pid"] for p in team if p["side"] == s], "score": 10 - s, "won": s == 0}
+                 for s in (0, 1)]
+        big_result = {"claims": {}, "players": team, "mode": "chel_6v6", "forfeit": None, "deltas": None,
+                      "result": {"status": "confirmed", "sides": sides, "left": "p1", "forfeit": True}}
         self.client.history_data = [
             *[{**_match(i, players=team), "rules": "5 min · Full sim"} for i in range(1, 12)],
-            *[_finished(100 + i) for i in range(5)],
+            *[{**big_result, "id": 100 + i, "started": NOW - 3000 - i} for i in range(RESULTS_SHOWN + 1)],
         ]
         self.client.lobby_data = [_lobby(code=f"C{i:04d}", host=long) for i in range(12)]
         board = _board(10)
@@ -780,6 +783,7 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(view.content_length(), TEXT_BUDGET)
         self.assertLessEqual(view.total_children_count, 40)
         self.assertIn("more games", _text(view))
+        self.assertIn("(forfeit) · <t:", _text(view))
 
     async def test_long_panel_drops_highlights_then_cuts_parts(self) -> None:
         cog = self._cog()

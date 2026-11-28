@@ -52,9 +52,10 @@ EDIT_TIMEOUT_SECONDS = 30.0
 DOWN_AFTER_FAILURES = 2
 BOARD_SIZE = 10
 LIST_CAP = 5
-RESULTS_SHOWN = 3
-# Enough history for "games played today" on a busy day; the server allows up to 200.
-HISTORY_LIMIT = 100
+RESULTS_SHOWN = 6
+# Games played this week need a week of history: 106 games in late November 2026. 200 is the server's maximum.
+HISTORY_LIMIT = 200
+WEEK_SECONDS = 7 * 86400  # the board's "this week" is the last 7 days too
 NAME_CAP = 24
 # Players shown per side; the rest become "+N", so a 6v6 Chel game stays one line.
 SIDE_SHOWN = 3
@@ -178,7 +179,6 @@ class OpenLobby:
     seats: str
     code: str
     opened: int
-    players: int = 0  # humans in the lobby, host included
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,8 +280,7 @@ def open_lobbies(rows: list[dict[str, Any]], opened: dict[str, int], now: float)
             when = int(round((now - age) / 60) * 60)
         players, cap = row.get("players"), row.get("cap")
         seats = f"{players}/{cap}" if isinstance(players, int) and isinstance(cap, int) else str(players or "?")
-        count = players if isinstance(players, int) and players > 0 else 0
-        lobbies.append(OpenLobby(str(row.get("host") or "?"), mode_label(row.get("mode")), seats, code, when, count))
+        lobbies.append(OpenLobby(str(row.get("host") or "?"), mode_label(row.get("mode")), seats, code, when))
     for gone in set(opened) - seen:
         del opened[gone]
     return sorted(lobbies, key=lambda lobby: lobby.opened)
@@ -348,12 +347,15 @@ def recent_results(matches: list[dict[str, Any]], limit: int = RESULTS_SHOWN) ->
     return sorted(rows, key=lambda row: row.finished, reverse=True)[:limit]
 
 
-def games_today(
-    matches: list[dict[str, Any]], now: float, zone: ZoneInfo, limit: int = HISTORY_LIMIT
-) -> tuple[int, bool]:
-    """(games played since local midnight, capped). Capped means the history response was full and even its
-    oldest match is from today, so there were more."""
-    midnight = datetime.fromtimestamp(now, zone).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+def local_midnight(now: float, zone: ZoneInfo) -> float:
+    """The start of today in `zone`, as a Unix time."""
+    return datetime.fromtimestamp(now, zone).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+
+
+def games_played(matches: list[dict[str, Any]], since: float, limit: int = HISTORY_LIMIT) -> tuple[int, bool]:
+    """(games played that started at or after `since`, capped). Played: off the ice with a result (confirmed,
+    disputed or waiting for a report). Capped: the history response was full and even its oldest match started
+    after `since`, so there were more."""
     count = 0
     starts = []
     for match in matches:
@@ -362,23 +364,12 @@ def games_today(
             continue
         starts.append(started)
         result = match.get("result")
-        if started >= midnight and not is_live(match) and isinstance(result, dict) and result.get("status") in _PLAYED:
+        if started >= since and not is_live(match) and isinstance(result, dict) and result.get("status") in _PLAYED:
             count += 1
-    return count, len(matches) >= limit and bool(starts) and min(starts) >= midnight
-
-
-def online_count(games: list[LiveGame], lobbies: list[OpenLobby]) -> int:
-    """Players on the ice plus players in open lobbies; a host who is also in a game counts once."""
-    playing = {name for game in games for side in game.sides for name in side}
-    waiting = sum(max(0, lobby.players - (lobby.host in playing)) for lobby in lobbies)
-    return len(playing) + waiting
+    return count, len(matches) >= limit and bool(starts) and min(starts) >= since
 
 
 # --- Rendering (pure: the same input always gives the same text) ----------------
-
-
-def _plural(count: int, word: str, many: str | None = None) -> str:
-    return f"**{count}** {word if count == 1 else many or word + 's'}"
 
 
 def _every(seconds: int) -> str:
@@ -393,29 +384,22 @@ def render_header(
     state: str,
     since: float | None,
     *,
-    games: list[LiveGame] | None,
-    lobbies: list[OpenLobby] | None,
-    online: int | None,
     today: tuple[int, bool] | None,
+    week: tuple[int, bool] | None,
     interval: int,
 ) -> str:
-    """A None count means its source kept failing (or never answered), so it shows as "–"."""
+    """`today` and `week` are (count, capped); None means the history kept failing (or never answered): "–"."""
     lines = [f"## {_HEADERS.get(state, _HEADERS[STATE_UNKNOWN])}"]
     if state == STATE_DOWN:
         lines.append(f"The server stopped answering <t:{int(since)}:R>." if since else "The server isn't answering.")
         lines.append(f"-# Still checking {_every(interval)}")
         return "\n".join(lines)
-    lines.append(" · ".join((
-        "**–** live games" if games is None else _plural(len(games), "live game"),
-        "**–** lobbies" if lobbies is None else _plural(len(lobbies), "lobby", "lobbies"),
-        f"**{'–' if online is None else online}** online",
-    )))
-    if today is None:
-        lines.append("📅 **–** games played today")
-    else:
-        count, capped = today
-        word = "game" if count == 1 and not capped else "games"
-        lines.append(f"📅 **{count}{'+' if capped else ''}** {word} played today")
+
+    def count(value: tuple[int, bool] | None) -> str:
+        return "**–**" if value is None else f"**{value[0]}{'+' if value[1] else ''}**"
+
+    word = "game" if today == (1, False) else "games"
+    lines.append(f"📅 {count(today)} {word} played today · {count(week)} this week")
     return "\n".join(lines)
 
 
@@ -458,13 +442,15 @@ def render_lobbies(lobbies: list[OpenLobby] | None, *, lobbies_ok: bool = True, 
 
 
 def render_results(results: list[Result]) -> str | None:
-    """Recent confirmed results, one line each, or None when there are none (the section is left out)."""
+    """Recent confirmed results, one line each with when they finished, or None when there are none (the section
+    is left out)."""
     if not results:
         return None
     lines = ["### ✅ Recent results"]
     for row in results:
         forfeit = " (forfeit)" if row.left else ""
-        lines.append(f"**{_side(row.winners)}** {row.score} {_side(row.losers)}{forfeit}")
+        when = f" · <t:{row.finished}:R>" if row.finished > 0 else ""
+        lines.append(f"**{_side(row.winners)}** {row.score} {_side(row.losers)}{forfeit}{when}")
     return "\n".join(lines)
 
 
@@ -633,7 +619,7 @@ def _describe(exc: BaseException) -> str:
 
 
 # Cut-down versions tried in order until the text fits TEXT_BUDGET: (list cap, results, highlights).
-_FALLBACKS = ((LIST_CAP, RESULTS_SHOWN, True), (3, 2, True), (2, 1, False), (1, 0, False))
+_FALLBACKS = ((LIST_CAP, RESULTS_SHOWN, True), (3, 3, True), (2, 2, False), (1, 0, False))
 
 
 class LiveStatusCog(commands.Cog):
@@ -667,6 +653,7 @@ class LiveStatusCog(commands.Cog):
         self._lobbies: list[OpenLobby] | None = None
         self._results: list[Result] = []
         self._today: tuple[int, bool] | None = None
+        self._week: tuple[int, bool] | None = None
         self._started: dict[int, int] = {}
         self._opened: dict[str, int] = {}
         self._bad_ticks = 0
@@ -757,19 +744,14 @@ class LiveStatusCog(commands.Cog):
 
     def _render(self, checked_at: float | None, cap: int, results: int, highlights: bool) -> Panel:
         games_ok, lobbies_ok, board_ok = self._fresh("history"), self._fresh("lobbies"), self._fresh("board")
-        games = self._games if games_ok else None
-        lobbies = self._lobbies if lobbies_ok else None
         blocks: list[tuple[str, ...]] = []
         for name in self.panels:
             if name == "status":
-                online = online_count(games, lobbies) if games is not None and lobbies is not None else None
                 header = render_header(
                     self.state.status,
                     self.state.since,
-                    games=games,
-                    lobbies=lobbies,
-                    online=online,
                     today=self._today if games_ok else None,
+                    week=self._week if games_ok else None,
                     interval=self.interval,
                 )
                 blocks.append((header,))
@@ -831,7 +813,8 @@ class LiveStatusCog(commands.Cog):
             else:
                 self._games = live_games(result, self._started, now)
                 self._results = recent_results(result)
-                self._today = games_today(result, now, self.zone)
+                self._today = games_played(result, local_midnight(now, self.zone))
+                self._week = games_played(result, now - WEEK_SECONDS)
 
         if not errors:
             self._bad_ticks = 0

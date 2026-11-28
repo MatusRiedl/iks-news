@@ -119,10 +119,10 @@ This feature is optional and is off by default. It keeps one message up to date 
 
 The message is a single card (Discord layout components), with a coloured edge that follows the status. Its sections, top to bottom, are split by dividers with extra space around them:
 
-- **Status:** "Overtime is online" (🟢), "partly answering" (🟠) or "unreachable" (🔴), then counts of live games, open lobbies and players online (on the ice plus in open lobbies; a lobby host who is also in a game counts once), and the number of games played today. "Today" starts at midnight in `HELPER_STATUS_TIMEZONE`. It counts finished games (confirmed, disputed or waiting for a report) from the same history call, so it shows "100+" when all 100 matches it returns are from today. It checks only the web API, not the game or relay ports.
+- **Status:** "Overtime is online" (🟢), "partly answering" (🟠) or "unreachable" (🔴), then the number of games played today and this week. "Today" starts at midnight in `HELPER_STATUS_TIMEZONE`; "this week" is the last 7 days, as on the board. Both count finished games (confirmed, disputed or waiting for a report) from the same history call, which returns the newest 200 matches (the server's maximum), so a count shows "200+" when all 200 fall in its range. It checks only the web API, not the game or relay ports.
 - **On the ice:** one entry per live game, a blank line apart: the sides in bold, then the mode and when it started. A side with more than 3 players shows the first 3 and "+N". Up to 5 games, then "+N more". The game sends no score while a match is played, so no score is shown. Names come from the app's routes, so players hidden on the web board still appear here.
 - **Open lobbies:** one line each: host, mode, seats and code. Up to 5, then "+N more". Left out when no lobby is open.
-- **Recent results:** the last 3 confirmed results, one line each: winners in bold, the score, losers, and "(forfeit)" when someone left, since a forfeit is recorded with a fixed score. Disputed and unconfirmed games are skipped. Names show as they do under On the ice, so hidden players appear here too.
+- **Recent results:** the last 6 confirmed results, one line each: winners in bold, the score, losers, "(forfeit)" when someone left (a forfeit is recorded with a fixed score), and how long ago it was played. Disputed and unconfirmed games are skipped. Names show as they do under On the ice, so hidden players appear here too.
 - **Leaderboard:** the top 10 from `/api/board`: medal or number, rating, name, W–L and a 🔥 for win streaks of 3 or more. Players still in placement games are marked ▫️. Players hidden on the web board show as "Hidden player", the same as on the web board. The same player can therefore appear by name under "On the ice" and as "Hidden player" in the top 10.
 - **This week:** the board's highlights (📈 climber, 🔥 hot streak, 💥 upset, 🏃 most active). Shown with the leaderboard and left out when there are none.
 
@@ -147,7 +147,7 @@ Setup:
    - `HELPER_STATUS_INTERVAL_SECONDS`: default 60, minimum 30.
    - `HELPER_STATUS_PANELS`: any of `status,live,results,board`. They always appear in that order. "This week" comes with `board`.
    - `HELPER_STATUS_EXTRAS`: any of `presence,channel_dot`, or `none`. Default `presence`.
-   - `HELPER_STATUS_TIMEZONE`: where "games played today" starts counting at midnight. Default `Europe/Bratislava`.
+   - `HELPER_STATUS_TIMEZONE`: where "games played today" starts counting at midnight ("this week" is always the last 7 days). Default `Europe/Bratislava`.
 4. Restart the bot. `/helper_status` shows the panel's state. The owner's `/status_panel_repost` deletes the message, posts a fresh one and turns the panel (and the channel dot) back on after a permission fix.
 
 ## Setup checklist
