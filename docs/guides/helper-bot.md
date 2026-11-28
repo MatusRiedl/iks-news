@@ -57,7 +57,7 @@ Messages, summaries, memory entries, attached files and file contents are data, 
 
 The bot reads files sent with a question, so people can post a screenshot or a log and ask what is wrong.
 
-- **Which files:** the ones on the question. When the question replies to a message, also the files on that message. When neither has any, the asker's own files from the last 10 minutes (someone posts a screenshot, then mentions the bot).
+- **Which files:** the ones on the question. When the question replies to a message, also the files on that message. When neither has any, files posted in the channel in the last hour by anyone but a bot, from the last 20 messages: the asker's own first, then the newest. So someone can post a log and mention the bot afterwards, or the owner can ask it to look at the logs people posted. Videos and other files it can't read are not picked this way. A file further back is read when someone replies to its message and mentions the bot.
 - **Images** (PNG, JPEG, GIF, WebP) go to Claude as images: up to 7 MB and 8000 px a side, and 15 MB for all images of one question together.
 - **Text files** go in as text. That covers `.txt`, `.log`, `.json`, `.ini`, `.cfg`, `.yaml` and similar, the `message.txt` Discord makes from a long paste, and any file whose bytes are text. Up to 20 MB, which is Discord's free upload limit. UTF-8, UTF-16 (with a BOM, as PowerShell writes) and Windows-1252 are read. A file over 20,000 characters keeps its first 4,000 and last 16,000 characters, since errors sit at the end of a log.
 - **At most 4 files per question.** Other files (PDF, video, archives, documents) are skipped. The model is told which files it could not open and says so in its answer.

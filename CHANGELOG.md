@@ -4,7 +4,7 @@ What changed in each version.
 
 ## Unreleased
 
-- **The helper bot reads attached files.** Screenshots go to Claude as images; text and log files (including the `message.txt` Discord makes from a long paste) go in as text. It also reads the files on the message a question replies to, or the asker's files from the last 10 minutes. Up to 4 files per question. The bot says which files it could not open. See "Attached files" in `docs/guides/helper-bot.md`.
+- **The helper bot reads attached files.** Screenshots go to Claude as images; text and log files (including the `message.txt` Discord makes from a long paste) go in as text. It also reads the files on the message a question replies to, or, when neither has any, files anyone posted in the channel in the last hour (the asker's own first). Up to 4 files per question. The bot says which files it could not open. See "Attached files" in `docs/guides/helper-bot.md`.
 
 ## 1.0.0 (2026-11-01)
 

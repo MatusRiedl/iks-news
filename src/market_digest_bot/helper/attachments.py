@@ -31,7 +31,7 @@ MAX_TEXT_BYTES = 20 * 1024 * 1024
 MAX_UNKNOWN_BYTES = 2 * 1024 * 1024
 TEXT_HEAD_CHARS = 4_000
 TEXT_TAIL_CHARS = 16_000
-RECENT_WINDOW = timedelta(minutes=10)
+RECENT_WINDOW = timedelta(minutes=60)
 DOWNLOAD_TIMEOUT_SECONDS = 30.0
 _NAME_CHARS = 80
 
@@ -41,6 +41,7 @@ TEXT_EXTENSIONS = frozenset(
 _TEXT_TYPES = frozenset({"application/json", "application/xml", "application/yaml", "application/x-yaml", "application/toml"})
 _IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
 _IMAGE_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+_UNREADABLE = frozenset({"other", "image_unsupported"})
 # Longest BOM first: the UTF-32 LE BOM starts with the UTF-16 LE one.
 _BOMS = (
     (codecs.BOM_UTF32_LE, "utf-32"),
@@ -52,7 +53,7 @@ _BOMS = (
 WHERE = {
     "question": "on the question",
     "replied_to": "on the message replied to",
-    "recent": "posted shortly before the question",
+    "recent": "posted earlier in the channel",
 }
 
 
@@ -96,17 +97,23 @@ def pick_sources(
     message: Any, reference: Any | None, recent: Sequence[Any], *, now: datetime
 ) -> list[Source]:
     """Files on the question, then on the message it replies to. Only when both have none,
-    the asker's own messages from the last few minutes (`recent` is newest first)."""
+    readable files posted in the channel within RECENT_WINDOW by anyone but a bot: the asker's own
+    first, then the newest, at most MAX_FILES (`recent` is newest first)."""
     sources = [Source("question", message.author.display_name, a) for a in message.attachments]
     if reference is not None:
         sources += [Source("replied_to", reference.author.display_name, a) for a in reference.attachments]
     if sources:
         return sources
+    own: list[Source] = []
+    others: list[Source] = []
     for msg in recent:
-        if msg.author.id != message.author.id or now - msg.created_at > RECENT_WINDOW:
+        if getattr(msg.author, "bot", False) or now - msg.created_at > RECENT_WINDOW:
             continue
-        sources += [Source("recent", msg.author.display_name, a) for a in msg.attachments]
-    return sources
+        # Videos and other unreadable files would only fill the slots with "couldn't open" notes.
+        files = [a for a in msg.attachments if guess_kind(a.filename, a.content_type) not in _UNREADABLE]
+        target = own if msg.author.id == message.author.id else others
+        target += [Source("recent", msg.author.display_name, a) for a in files]
+    return (own + others)[:MAX_FILES]
 
 
 def guess_kind(filename: str, content_type: str | None) -> str:

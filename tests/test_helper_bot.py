@@ -137,6 +137,14 @@ class BuildQuestionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("ERROR: no audio device", question.attachments[0].blocks[0]["text"])
         self.assertEqual(question.recent_messages, ["[11:58] Jana: [attachment: game.log]"])
 
+    async def test_question_reads_someone_elses_earlier_file(self):
+        earlier = self._msg("", [("message.txt", b"Initialized: Profiler")], author_id=OTHER, minutes_ago=42)
+        question = await self._build(self._msg(f"<@{BOT}> check the logs above", history=[earlier]))
+        self.assertEqual(question.text, "check the logs above")
+        (part,) = question.attachments
+        self.assertIn('where="posted earlier in the channel"', part.blocks[0]["text"])
+        self.assertIn("Initialized: Profiler", part.blocks[0]["text"])
+
     async def test_bare_mention_without_files_is_ignored(self):
         self.assertIsNone(await self._build(self._msg(f"<@{BOT}>")))
 

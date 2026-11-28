@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import codecs
+import mimetypes
 import unittest
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -215,10 +216,10 @@ class LoadTests(unittest.IsolatedAsyncioTestCase):
 class PickSourcesTests(unittest.TestCase):
     NOW = datetime(2026, 11, 28, 12, 0, tzinfo=UTC)
 
-    def _msg(self, author_id: int, files: list[str], minutes_ago: float = 0, name: str = "Jana"):
+    def _msg(self, author_id: int, files: list[str], minutes_ago: float = 0, name: str = "Jana", bot: bool = False):
         return SimpleNamespace(
-            author=SimpleNamespace(id=author_id, display_name=name),
-            attachments=[SimpleNamespace(filename=f) for f in files],
+            author=SimpleNamespace(id=author_id, display_name=name, bot=bot),
+            attachments=[SimpleNamespace(filename=f, content_type=mimetypes.guess_type(f)[0]) for f in files],
             created_at=self.NOW - timedelta(minutes=minutes_ago),
         )
 
@@ -233,15 +234,26 @@ class PickSourcesTests(unittest.TestCase):
         self.assertEqual(self._names(sources), [("question", "q.png"), ("replied_to", "r.log")])
         self.assertEqual(sources[1].author, "Petr")
 
-    def test_recent_files_from_the_asker_only_within_the_window(self):
+    def test_recent_files_from_anyone_within_the_window(self):
         message = self._msg(1, [])
         recent = [
-            self._msg(2, ["other.png"], minutes_ago=1),
-            self._msg(1, ["mine.png"], minutes_ago=2),
-            self._msg(1, ["stale.png"], minutes_ago=11),
+            self._msg(2, ["other.log"], minutes_ago=1, name="Petr"),
+            self._msg(3, ["chart.png"], minutes_ago=2, name="NewsBot", bot=True),
+            self._msg(1, ["mine.png"], minutes_ago=5),
+            self._msg(4, ["clip.mp4", "older.txt"], minutes_ago=42, name="Eva"),
+            self._msg(2, ["stale.png"], minutes_ago=61, name="Petr"),
         ]
         sources = pick_sources(message, None, recent, now=self.NOW)
-        self.assertEqual(self._names(sources), [("recent", "mine.png")])
+        # The asker's own file first, then the newest; no bots, no videos, nothing past the hour.
+        self.assertEqual(
+            self._names(sources), [("recent", "mine.png"), ("recent", "other.log"), ("recent", "older.txt")]
+        )
+        self.assertEqual([s.author for s in sources], ["Jana", "Petr", "Eva"])
+
+    def test_recent_files_stop_at_the_file_limit(self):
+        recent = [self._msg(2, [f"{i}.log"], minutes_ago=i, name="Petr") for i in range(1, MAX_FILES + 3)]
+        sources = pick_sources(self._msg(1, []), None, recent, now=self.NOW)
+        self.assertEqual([s.attachment.filename for s in sources], [f"{i}.log" for i in range(1, MAX_FILES + 1)])
 
     def test_nothing_attached(self):
         self.assertEqual(pick_sources(self._msg(1, []), self._msg(2, []), [], now=self.NOW), [])
