@@ -46,12 +46,13 @@ class FakePartial:
 
 
 class FakeChannel:
-    def __init__(self, guild_id: int = GUILD_ID, name: str = "channel") -> None:
-        self.id = CHANNEL_ID
+    def __init__(self, guild_id: int = GUILD_ID, name: str = "channel", channel_id: int = CHANNEL_ID) -> None:
+        self.id = channel_id
         self.name = name
         self.guild = SimpleNamespace(id=guild_id)
         self.messages: dict[int, Any] = {}
         self.sent: list[discord.ui.LayoutView] = []
+        self.sent_extras: list[dict[str, Any]] = []  # file and allowed_mentions of each post
         self.edits: list[tuple[int, discord.ui.LayoutView]] = []
         self.deleted: list[int] = []
         self.renames: list[str] = []
@@ -61,12 +62,13 @@ class FakeChannel:
         self.rename_error: Exception | None = None
         self._next_id = 1000
 
-    async def send(self, *, view: discord.ui.LayoutView) -> SimpleNamespace:
+    async def send(self, *, view: discord.ui.LayoutView, **extras: Any) -> SimpleNamespace:
         if self.send_error is not None:
             raise self.send_error
         self._next_id += 1
         self.messages[self._next_id] = view
         self.sent.append(view)
+        self.sent_extras.append(extras)
         return SimpleNamespace(id=self._next_id)
 
     async def edit(self, *, name: str, reason: str) -> None:  # a channel rename

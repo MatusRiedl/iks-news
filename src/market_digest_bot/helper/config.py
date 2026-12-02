@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -29,6 +30,12 @@ DEFAULT_STATUS_INTERVAL_SECONDS = 60
 MIN_STATUS_INTERVAL_SECONDS = 30
 # "Games played today" on the panel counts from midnight in this zone.
 DEFAULT_STATUS_TIMEZONE = "Europe/Bratislava"
+# Social media panel: one channel message with the accounts' numbers and latest videos, plus a short
+# message per new video. The title comes from .env.helper (the public repo carries no brand names).
+DEFAULT_SOCIAL_TITLE = "On social"
+DEFAULT_SOCIAL_INTERVAL_SECONDS = 900
+MIN_SOCIAL_INTERVAL_SECONDS = 300
+_YOUTUBE_CHANNEL_ID = re.compile(r"UC[\w-]{22}")
 
 
 def load_helper_env() -> None:
@@ -57,6 +64,8 @@ class HelperConfig:
     status_panels: tuple[str, ...] = STATUS_PANELS
     status_extras: tuple[str, ...] = DEFAULT_STATUS_EXTRAS
     status_timezone: str = DEFAULT_STATUS_TIMEZONE
+    # Social media panel; off while None.
+    social: SocialSettings | None = None
 
     @classmethod
     def from_env(cls) -> "HelperConfig":
@@ -116,7 +125,23 @@ class HelperConfig:
             status_panels=status_panels,
             status_extras=status_extras,
             status_timezone=parse_status_timezone(),
+            social=parse_social_settings(),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class SocialSettings:
+    channel_id: int
+    title: str = DEFAULT_SOCIAL_TITLE
+    interval_seconds: int = DEFAULT_SOCIAL_INTERVAL_SECONDS
+    # New-video messages go here; off while None. The role, if set, is pinged in them.
+    announce_channel_id: int | None = None
+    announce_role_id: int | None = None
+    youtube_channel_id: str | None = None
+    # Without a key the YouTube row has no subscriber or view counts (the public feed has none).
+    youtube_api_key: str | None = field(default=None, repr=False)  # kept out of logs and tracebacks
+    # Settings that were wrong or incomplete and are ignored, for the log and /helper_status.
+    warnings: tuple[str, ...] = ()
 
 
 def parse_status_settings() -> tuple[int | None, str | None, int, tuple[str, ...], tuple[str, ...]]:
@@ -155,6 +180,59 @@ def parse_status_timezone() -> str:
     except (ZoneInfoNotFoundError, ValueError) as exc:
         raise ConfigError(f"HELPER_STATUS_TIMEZONE `{name}` is not a known time zone (e.g. Europe/Bratislava).") from exc
     return name
+
+
+def parse_social_settings() -> SocialSettings | None:
+    """The social media panel, off when HELPER_SOCIAL_CHANNEL_ID is unset.
+
+    Only a bad channel ID stops the bot. The owner adds the platforms' keys one at a time on the live
+    box, so anything else that is wrong becomes a warning and that part stays off.
+    """
+    raw_channel = os.getenv("HELPER_SOCIAL_CHANNEL_ID", "").strip()
+    if not raw_channel:
+        return None
+    channel_id = _parse_positive_int(raw_channel, variable_name="HELPER_SOCIAL_CHANNEL_ID")
+    warnings: list[str] = []
+
+    def optional_id(name: str) -> int | None:
+        raw = os.getenv(name, "").strip()
+        if not raw:
+            return None
+        if raw.isdigit() and int(raw) > 0:
+            return int(raw)
+        warnings.append(f"{name} is not a Discord ID; ignored")
+        return None
+
+    interval = DEFAULT_SOCIAL_INTERVAL_SECONDS
+    raw_interval = os.getenv("HELPER_SOCIAL_INTERVAL_SECONDS", "").strip()
+    if raw_interval:
+        if raw_interval.isdigit() and int(raw_interval) >= MIN_SOCIAL_INTERVAL_SECONDS:
+            interval = int(raw_interval)
+        else:
+            warnings.append(
+                f"HELPER_SOCIAL_INTERVAL_SECONDS must be a whole number of at least {MIN_SOCIAL_INTERVAL_SECONDS}; "
+                f"using {DEFAULT_SOCIAL_INTERVAL_SECONDS}"
+            )
+
+    youtube_channel_id = os.getenv("HELPER_YOUTUBE_CHANNEL_ID", "").strip() or None
+    youtube_api_key = os.getenv("HELPER_YOUTUBE_API_KEY", "").strip() or None
+    if youtube_channel_id and not _YOUTUBE_CHANNEL_ID.fullmatch(youtube_channel_id):
+        warnings.append("HELPER_YOUTUBE_CHANNEL_ID must be a channel ID starting with UC; YouTube is off")
+        youtube_channel_id = None
+    if youtube_api_key and not youtube_channel_id:
+        warnings.append("HELPER_YOUTUBE_API_KEY is set without a valid HELPER_YOUTUBE_CHANNEL_ID; YouTube is off")
+        youtube_api_key = None
+
+    return SocialSettings(
+        channel_id=channel_id,
+        title=os.getenv("HELPER_SOCIAL_TITLE", "").strip()[:100] or DEFAULT_SOCIAL_TITLE,
+        interval_seconds=interval,
+        announce_channel_id=optional_id("HELPER_SOCIAL_ANNOUNCE_CHANNEL_ID"),
+        announce_role_id=optional_id("HELPER_SOCIAL_ANNOUNCE_ROLE_ID"),
+        youtube_channel_id=youtube_channel_id,
+        youtube_api_key=youtube_api_key,
+        warnings=tuple(warnings),
+    )
 
 
 def _parse_choices(

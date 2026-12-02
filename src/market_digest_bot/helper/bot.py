@@ -31,6 +31,7 @@ from .config import HelperConfig
 from .discord_text import split_for_discord
 from .knowledge import KnowledgeBase, load_repo_specs
 from .live_status import LiveStatusCog
+from .social.cog import SocialPanelCog
 from .memory import MemoryStore, format_entries, is_capturable
 from .timezone import TimezoneCog
 
@@ -238,6 +239,8 @@ class HelperBot(commands.Bot):
         await self.add_cog(TimezoneCog(), guilds=self._guild_objects)
         if self.config.status_channel_id is not None:
             await self.add_cog(LiveStatusCog(self), guilds=self._guild_objects)
+        if self.config.social is not None:
+            await self.add_cog(SocialPanelCog(self), guilds=self._guild_objects)
         self.tree.add_command(
             app_commands.ContextMenu(name="Remember as answer", callback=_remember_as_answer),
             guilds=self._guild_objects,
@@ -253,13 +256,15 @@ class HelperBot(commands.Bot):
         self._repo_sync_task.start()
         self._summary_task.start()
         LOGGER.info(
-            "Helper ready: %s, effort %s, daily budget %s, %s remembered answers, summaries %s, Overtime panel %s",
+            "Helper ready: %s, effort %s, daily budget %s, %s remembered answers, summaries %s, Overtime panel %s, "
+            "social panel %s",
             self.config.model,
             self.config.effort,
             f"${self.config.daily_budget_usd:.2f}" if self.config.daily_budget_usd else "off",
             len(self.memory),
             "on" if self.config.openai_api_key else "off (no OPENAI_NANO_API_KEY)",
             f"on (channel {self.config.status_channel_id})" if self.config.status_channel_id else "off",
+            f"on (channel {self.config.social.channel_id})" if self.config.social else "off",
         )
 
     async def close(self) -> None:
@@ -726,6 +731,8 @@ class HelperCog(commands.Cog):
         summaries = f"on, {self.bot.summaries.count()} channel(s)" if config.openai_api_key else "off"
         panel_cog = self.bot.get_cog("LiveStatusCog")
         panel = panel_cog.status_line() if isinstance(panel_cog, LiveStatusCog) else "off"
+        social_cog = self.bot.get_cog("SocialPanelCog")
+        social = social_cog.status_line() if isinstance(social_cog, SocialPanelCog) else "off"
         lines = [
             f"**Model:** {config.model}, effort {config.effort}",
             f"**Spent today (est.):** ${self.bot.spend.spent():.2f}{budget}",
@@ -733,6 +740,7 @@ class HelperCog(commands.Cog):
             f"**Memory:** {len(self.bot.memory)} answers",
             f"**Channel summaries:** {summaries}",
             f"**Overtime panel:** {panel}",
+            f"**Social panel:** {social}",
         ]
         await interaction.response.send_message("\n".join(lines)[:1900], ephemeral=True)
 
