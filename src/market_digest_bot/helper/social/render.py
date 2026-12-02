@@ -37,6 +37,7 @@ _UNITS = {
 COLOUR = 0x5865F2
 ENTRIES_SHOWN = 5
 TITLE_CAP = 90
+TEXT_BUDGET = 3800  # Discord allows 4,000 characters of text in one layout message
 # The same clip on two platforms: published this close together and sharing enough words.
 MATCH_WINDOW_SECONDS = 6 * 3600
 MATCH_MIN_SHARED = 2
@@ -59,6 +60,7 @@ class Row:
     platform: str
     counts: tuple[tuple[str, int], ...] | None
     stale_since: float | None = None
+    notice: str | None = None  # e.g. "sign-in runs out in 9 days"
 
 
 def _escape(text: str) -> str:
@@ -97,6 +99,8 @@ def render_row(row: Row) -> str:
         text = f"{emoji} **{name}** · " + " · ".join(_count_text(k, v) for k, v in row.counts)
     if row.stale_since is not None:
         text += f"\n-# last updated <t:{int(row.stale_since)}:R>"
+    if row.notice:
+        text += f"\n-# ⚠️ {row.notice}"
     return text
 
 
@@ -158,7 +162,12 @@ def render_entry(group: list[Item]) -> str:
     links = []
     for item in group:
         name = PLATFORMS[item.platform][1]
-        views = f" {_count_text('views', item.views)}" if item.views is not None else ""
+        if item.views is not None:
+            views = f" {_count_text('views', item.views)}"
+        elif item.likes is not None:
+            views = f" {_count_text('likes', item.likes)}"
+        else:
+            views = ""
         links.append(f"[{name}]({item.url}){views}")
     published = min(item.published for item in group)
     return f"**{_escape(short_title(first.title or 'Untitled'))}**\n-# {' · '.join(links)} · <t:{int(published)}:R>"
@@ -172,13 +181,17 @@ def render_panel(
     checked_at: float,
 ) -> Panel:
     header = "\n".join([f"## 📣 {_escape(title)}", *(render_row(row) for row in rows)])
-    blocks: list[tuple[str, ...]] = [(header,)]
     entries = [render_entry(group) for group in group_clips(items)[:ENTRIES_SHOWN]]
-    blocks.append(("\n".join(["### 🎬 Latest videos", *entries]) if entries else "### 🎬 Latest videos\nNone yet.",))
     buttons = tuple(
         (PLATFORMS[p][1], profiles[p]) for p in ORDER if p != "discord" and profiles.get(p)
     )[:5]
-    return Panel(COLOUR, tuple(blocks), buttons, f"-# Updated <t:{int(checked_at)}:R>")
+    footer = f"-# Updated <t:{int(checked_at)}:R>"
+    while True:  # long share links on four platforms could pass Discord's limit: drop the oldest entries
+        videos = "\n".join(["### 🎬 Latest videos", *entries]) if entries else "### 🎬 Latest videos\nNone yet."
+        panel = Panel(COLOUR, ((header,), (videos,)), buttons, footer)
+        if panel.text_length() <= TEXT_BUDGET or not entries:
+            return panel
+        entries.pop()
 
 
 # --- The new-video message ---------------------------------------------------------------

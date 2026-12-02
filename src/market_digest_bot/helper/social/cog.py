@@ -40,7 +40,9 @@ from .render import (
     render_panel,
     same_clip,
 )
+from .accounts import InstagramSource, TikTokSource, XSource
 from .sources import DiscordSource, Item, Source, YouTubeSource, describe, new_http_client
+from .tokens import TokenStore
 
 if TYPE_CHECKING:
     from ..bot import HelperBot
@@ -184,6 +186,8 @@ class SocialPanelCog(commands.Cog):
         self._lock = asyncio.Lock()
         self._errors: dict[str, str] = {}
         self._api_notes: dict[str, str] = {}
+        self._notices: dict[str, str] = {}  # sign-in notes per platform, shown on the card and in the status
+        self._tokens: TokenStore | None = None
         self._late: list[tuple[Announcement, Item]] = []
         self._last_edit = 0.0
         self.announce_error: str | None = None
@@ -250,8 +254,19 @@ class SocialPanelCog(commands.Cog):
     def sources(self, guild_id: int) -> list[Source]:
         if self._sources is None:
             built: list[Source] = []
-            if self.settings.youtube_channel_id:
-                built.append(YouTubeSource(self.http, self.settings.youtube_channel_id, self.settings.youtube_api_key))
+            s, data = self.settings, self.bot.config.data_dir / "helper"
+            if s.youtube_channel_id:
+                built.append(YouTubeSource(self.http, s.youtube_channel_id, s.youtube_api_key))
+            if s.tiktok_client_key or s.instagram_token or s.x_client_id:
+                self._tokens = TokenStore(data / "social_tokens.json", clock=self._clock)
+            if self._tokens and s.tiktok_client_key and s.tiktok_client_secret and s.tiktok_refresh_token:
+                built.append(TikTokSource(self.http, self._tokens, s.tiktok_client_key, s.tiktok_client_secret,
+                                          s.tiktok_refresh_token, clock=self._clock))
+            if self._tokens and s.instagram_token:
+                built.append(InstagramSource(self.http, self._tokens, s.instagram_token, clock=self._clock))
+            if self._tokens and s.x_client_id and s.x_refresh_token:
+                built.append(XSource(self.http, self._tokens, s.x_client_id, s.x_client_secret, s.x_refresh_token,
+                                     data / "social_x.json", clock=self._clock))
             built.append(DiscordSource(self.bot, guild_id))
             self._sources = built
         return self._sources
@@ -287,6 +302,13 @@ class SocialPanelCog(commands.Cog):
                     self._api_notes[name] = api_note
                 else:
                     self._api_notes.pop(name, None)
+            notice = "needs a new sign-in" if getattr(source, "refused", None) else getattr(source, "notice", None)
+            if notice:
+                if notice != self._notices.get(name):
+                    LOGGER.warning("Social panel: %s %s", name, notice)
+                self._notices[name] = notice
+            else:
+                self._notices.pop(name, None)
             if isinstance(result, Exception):
                 reason = describe(result)
                 if reason != self._errors.get(name):
@@ -301,8 +323,9 @@ class SocialPanelCog(commands.Cog):
                 platform.counts, platform.counts_at = list(result.counts), now
             if result.profile_url:
                 platform.profile = result.profile_url
-            platform.items = list(result.items)
-            self._note_new(platform, result.items, now)
+            if result.items is not None:  # None: the source skipped its post list this time
+                platform.items = list(result.items)
+                self._note_new(platform, result.items, now)
 
     def _note_new(self, platform: PlatformState, items: tuple[Item, ...], now: float) -> None:
         if not platform.seeded:  # the first fetch of this platform: remember, announce nothing
@@ -393,13 +416,20 @@ class SocialPanelCog(commands.Cog):
         return True
 
     async def _edit_announcement(self, channel: Any, announcement: Announcement) -> None:
-        view = build_announcement(
-            announcement.items, role_id=self.settings.announce_role_id, has_thumbnail=announcement.thumbnail
-        )
-        try:
-            await channel.get_partial_message(announcement.message_id).edit(view=view)
-        except discord.HTTPException as exc:
-            LOGGER.warning("Could not add a link to new-video message %s: %s", announcement.message_id, exc)
+        # The picture is the message's own attachment, referenced by name. If Discord refuses that reference
+        # in an edit, the link is still added and the picture left out.
+        for picture in (True, False) if announcement.thumbnail else (False,):
+            view = build_announcement(announcement.items, role_id=self.settings.announce_role_id, has_thumbnail=picture)
+            try:
+                await channel.get_partial_message(announcement.message_id).edit(view=view)
+                return
+            except discord.HTTPException as exc:
+                if picture and exc.status == 400:
+                    LOGGER.warning("Discord refused the picture in an edit of message %s; editing without it",
+                                   announcement.message_id)
+                    continue
+                LOGGER.warning("Could not add a link to new-video message %s: %s", announcement.message_id, exc)
+                return
 
     async def _thumbnail(self, item: Item) -> bytes | None:
         if not item.thumbnail:
@@ -432,7 +462,8 @@ class SocialPanelCog(commands.Cog):
                 and now - state.counts_at <= KEEP_STATS_SECONDS
             counts = tuple(state.counts) if fresh_counts else ()
             since = state.counts_at if fresh_counts else state.fetched_at
-            rows.append(Row(name, counts, since if since is not None and now - since > stale_after else None))
+            rows.append(Row(name, counts, since if since is not None and now - since > stale_after else None,
+                            self._notices.get(name)))
             items.extend(state.items)
             if state.profile:
                 profiles[name] = state.profile
@@ -454,6 +485,10 @@ class SocialPanelCog(commands.Cog):
                 parts.append(f"{name} API failing ({self._api_notes[source.platform]}), using the feed")
             elif isinstance(source, YouTubeSource) and not source.api_key:
                 parts.append(f"{name} without an API key (no channel numbers)")
+            if source.platform in self._notices and source.platform not in self._errors:
+                parts.append(f"{name} {self._notices[source.platform]}")
+        if self._tokens is not None and self._tokens.save_error:
+            parts.append(self._tokens.save_error)
         if self.settings.announce_channel_id is None:
             parts.append("new-video messages off")
         else:

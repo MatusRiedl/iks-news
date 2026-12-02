@@ -1,10 +1,14 @@
 """Where the social panel's numbers come from: one small class per platform, each with `fetch() -> Snapshot`.
 
-Only official APIs and feeds. Keys travel in request headers, never in URLs, because httpx logs every
-request URL at INFO level. Errors are raised as `SourceError` with a short reason that is safe to log.
+Only official APIs and feeds. Keys travel in request headers where the platform allows it, because httpx
+logs every request URL at INFO level; Instagram documents only the `access_token` query parameter, so the
+httpx logger masks that parameter (`mask_tokens_in_httpx_log`). Errors are raised as `SourceError` with a
+short reason that is safe to log; never log `str()` of an httpx error, it holds the full URL.
 """
 from __future__ import annotations
 
+import logging
+import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime
@@ -42,15 +46,17 @@ class Item:
     views: int | None = None
     caption: str = ""
     thumbnail: str | None = None
+    likes: int | None = None  # shown when a platform gives no views
 
 
 @dataclass(frozen=True, slots=True)
 class Snapshot:
-    """What one fetch saw. `counts` is None when this fetch could not get them (the panel keeps the last ones)."""
+    """What one fetch saw. `counts` is None when this fetch could not get them (the panel keeps the last ones);
+    `items` is None when the source skipped its post list this time (X reads them hourly, they cost money)."""
 
     platform: str
     counts: tuple[tuple[str, int], ...] | None
-    items: tuple[Item, ...]
+    items: tuple[Item, ...] | None
     profile_url: str | None = None
 
 
@@ -60,7 +66,27 @@ class Source(Protocol):
     async def fetch(self) -> Snapshot: ...
 
 
+_TOKEN_IN_URL = re.compile(r"(access_token=)[^&\s\"']+")
+
+
+class _MaskTokens(logging.Filter):
+    """Replaces `access_token=…` in httpx's request log line."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        if "access_token=" in message:
+            record.msg, record.args = _TOKEN_IN_URL.sub(lambda m: m.group(1) + "***", message), ()
+        return True
+
+
+def mask_tokens_in_httpx_log() -> None:
+    logger = logging.getLogger("httpx")
+    if not any(isinstance(f, _MaskTokens) for f in logger.filters):
+        logger.addFilter(_MaskTokens())
+
+
 def new_http_client(transport: httpx.AsyncBaseTransport | None = None) -> httpx.AsyncClient:
+    mask_tokens_in_httpx_log()
     return httpx.AsyncClient(
         timeout=REQUEST_TIMEOUT_SECONDS, headers={"User-Agent": USER_AGENT}, transport=transport,
         follow_redirects=True,

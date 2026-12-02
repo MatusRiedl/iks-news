@@ -140,6 +140,17 @@ class SocialSettings:
     youtube_channel_id: str | None = None
     # Without a key the YouTube row has no subscriber or view counts (the public feed has none).
     youtube_api_key: str | None = field(default=None, repr=False)  # kept out of logs and tracebacks
+    # TikTok: an app's client key and secret plus the refresh token from `scripts/social_auth.py tiktok`.
+    tiktok_client_key: str | None = None
+    tiktok_client_secret: str | None = field(default=None, repr=False)
+    tiktok_refresh_token: str | None = field(default=None, repr=False)
+    # Instagram: the 60-day token from the Meta app dashboard; the bot renews it.
+    instagram_token: str | None = field(default=None, repr=False)
+    # X: OAuth 2.0 client ID (plus the secret for a confidential app) and the refresh token from
+    # `scripts/social_auth.py x`.
+    x_client_id: str | None = None
+    x_client_secret: str | None = field(default=None, repr=False)
+    x_refresh_token: str | None = field(default=None, repr=False)
     # Settings that were wrong or incomplete and are ignored, for the log and /helper_status.
     warnings: tuple[str, ...] = ()
 
@@ -223,6 +234,23 @@ def parse_social_settings() -> SocialSettings | None:
         warnings.append("HELPER_YOUTUBE_API_KEY is set without a valid HELPER_YOUTUBE_CHANNEL_ID; YouTube is off")
         youtube_api_key = None
 
+    def complete(platform: str, required: dict[str, str | None]) -> bool:
+        missing = [name for name, value in required.items() if not value]
+        if missing and len(missing) < len(required):
+            warnings.append(f"{platform} needs {', '.join(missing)} too; {platform} is off")
+        return not missing
+
+    def env(name: str) -> str | None:
+        return os.getenv(name, "").strip() or None
+
+    tiktok = {name: env(name) for name in
+              ("HELPER_TIKTOK_CLIENT_KEY", "HELPER_TIKTOK_CLIENT_SECRET", "HELPER_TIKTOK_REFRESH_TOKEN")}
+    tiktok_on = complete("TikTok", tiktok)
+    x = {name: env(name) for name in ("HELPER_X_CLIENT_ID", "HELPER_X_REFRESH_TOKEN")}
+    x_on = complete("X", x)
+    if env("HELPER_X_CLIENT_SECRET") and not x_on and not any(x.values()):
+        warnings.append("X needs HELPER_X_CLIENT_ID, HELPER_X_REFRESH_TOKEN too; X is off")
+
     return SocialSettings(
         channel_id=channel_id,
         title=os.getenv("HELPER_SOCIAL_TITLE", "").strip()[:100] or DEFAULT_SOCIAL_TITLE,
@@ -231,6 +259,13 @@ def parse_social_settings() -> SocialSettings | None:
         announce_role_id=optional_id("HELPER_SOCIAL_ANNOUNCE_ROLE_ID"),
         youtube_channel_id=youtube_channel_id,
         youtube_api_key=youtube_api_key,
+        tiktok_client_key=tiktok["HELPER_TIKTOK_CLIENT_KEY"] if tiktok_on else None,
+        tiktok_client_secret=tiktok["HELPER_TIKTOK_CLIENT_SECRET"] if tiktok_on else None,
+        tiktok_refresh_token=tiktok["HELPER_TIKTOK_REFRESH_TOKEN"] if tiktok_on else None,
+        instagram_token=env("HELPER_INSTAGRAM_TOKEN"),
+        x_client_id=x["HELPER_X_CLIENT_ID"] if x_on else None,
+        x_client_secret=env("HELPER_X_CLIENT_SECRET") if x_on else None,
+        x_refresh_token=x["HELPER_X_REFRESH_TOKEN"] if x_on else None,
         warnings=tuple(warnings),
     )
 

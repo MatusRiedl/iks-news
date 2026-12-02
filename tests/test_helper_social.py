@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +13,7 @@ from unittest.mock import AsyncMock, patch
 import discord
 import httpx
 
-from helper_fakes import CHANNEL_ID, GUILD_ID, NOW, Clock, FakeChannel
+from helper_fakes import CHANNEL_ID, GUILD_ID, NOW, Clock, FakeChannel, FakePartial, http_error
 from helper_fakes import view_text as _text
 from market_digest_bot.config import ConfigError
 from market_digest_bot.helper.config import DEFAULT_SOCIAL_INTERVAL_SECONDS, SocialSettings, parse_social_settings
@@ -133,7 +134,34 @@ class ConfigTests(unittest.TestCase):
             HELPER_SOCIAL_ANNOUNCE_CHANNEL_ID="11", HELPER_SOCIAL_ANNOUNCE_ROLE_ID="12",
             HELPER_YOUTUBE_CHANNEL_ID=YT_ID, HELPER_YOUTUBE_API_KEY="key",
         )
-        self.assertEqual(settings, SocialSettings(10, "Our socials", 600, 11, 12, YT_ID, "key", ()))
+        self.assertEqual(settings, SocialSettings(10, "Our socials", 600, 11, 12, YT_ID, "key", warnings=()))
+
+    def test_signed_in_platforms(self) -> None:
+        settings = self._parse(
+            HELPER_SOCIAL_CHANNEL_ID="10", HELPER_TIKTOK_CLIENT_KEY="ck", HELPER_TIKTOK_CLIENT_SECRET="tt-secret",
+            HELPER_TIKTOK_REFRESH_TOKEN="tt-refresh", HELPER_INSTAGRAM_TOKEN="ig-token", HELPER_X_CLIENT_ID="xid",
+            HELPER_X_CLIENT_SECRET="x-secret", HELPER_X_REFRESH_TOKEN="x-refresh",
+        )
+        assert settings is not None
+        self.assertEqual(
+            (settings.tiktok_client_key, settings.tiktok_client_secret, settings.tiktok_refresh_token,
+             settings.instagram_token, settings.x_client_id, settings.x_client_secret, settings.x_refresh_token),
+            ("ck", "tt-secret", "tt-refresh", "ig-token", "xid", "x-secret", "x-refresh"),
+        )
+        self.assertEqual(settings.warnings, ())
+        for secret in ("tt-secret", "tt-refresh", "ig-token", "x-secret", "x-refresh"):
+            self.assertNotIn(secret, repr(settings))
+
+    def test_half_set_platforms_warn_and_stay_off(self) -> None:
+        settings = self._parse(HELPER_SOCIAL_CHANNEL_ID="10", HELPER_TIKTOK_CLIENT_KEY="ck",
+                               HELPER_X_CLIENT_SECRET="x-secret")
+        assert settings is not None
+        self.assertIsNone(settings.tiktok_client_key)
+        self.assertIsNone(settings.x_client_secret)
+        self.assertEqual(settings.warnings, (
+            "TikTok needs HELPER_TIKTOK_CLIENT_SECRET, HELPER_TIKTOK_REFRESH_TOKEN too; TikTok is off",
+            "X needs HELPER_X_CLIENT_ID, HELPER_X_REFRESH_TOKEN too; X is off",
+        ))
 
     def test_other_mistakes_warn_and_stay_off(self) -> None:
         settings = self._parse(
@@ -304,11 +332,14 @@ class FakeSource:
         self.counts = counts
         self.items = items or []
         self.error: Exception | None = None
+        self.skip_items = False
+        self.notice: str | None = None
+        self.refused: str | None = None
 
     async def fetch(self) -> Snapshot:
         if self.error is not None:
             raise self.error
-        items = tuple(sorted(self.items, key=lambda i: i.published, reverse=True))
+        items = None if self.skip_items else tuple(sorted(self.items, key=lambda i: i.published, reverse=True))
         return Snapshot(self.platform, self.counts, items, f"https://example.com/{self.platform}")
 
 
@@ -406,6 +437,27 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(message_id, 1001)
         self.assertIn("TikTok", [b.label for b in view.walk_children() if isinstance(b, discord.ui.Button)])
 
+    async def test_a_refused_picture_in_an_edit_still_adds_the_link(self) -> None:
+        cog = self._cog()
+        await cog.tick()
+        self.youtube.items.append(_item("youtube", "new", "Game 7 overtime winner breakdown", NOW + 60,
+                                        thumbnail="https://i.example.com/new.jpg"))
+        await self._ticks(cog, 2)
+        self.assertIn("file", self.news.sent_extras[0])
+        original = FakePartial.edit
+
+        async def edit(partial: FakePartial, **kwargs: Any) -> None:
+            if any(isinstance(c, discord.ui.MediaGallery) for c in kwargs["view"].walk_children()):
+                raise http_error(discord.HTTPException, 400)
+            await original(partial, **kwargs)
+
+        self.tiktok.items.append(_item("tiktok", "late", "x", NOW + 2000, caption="game 7 overtime winner #hockey"))
+        with patch.object(FakePartial, "edit", edit):
+            await self._ticks(cog)
+        _, view = self.news.edits[-1]
+        self.assertIn("TikTok", [b.label for b in view.walk_children() if isinstance(b, discord.ui.Button)])
+        self.assertFalse(any(isinstance(c, discord.ui.MediaGallery) for c in view.walk_children()))
+
     async def test_old_or_many_new_videos(self) -> None:
         cog = self._cog()
         await cog.tick()
@@ -459,6 +511,42 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         text = _text(self.panel.edits[-1][1])
         self.assertIn(f"6 subscribers · 472 views · 4 videos\n-# last updated <t:{int(NOW)}:R>", text)
         self.assertIn("Fresh upload", text)
+
+    async def test_sources_follow_the_settings(self) -> None:
+        cog = self._cog()
+        cog._sources = None
+        cog.settings = replace(cog.settings, youtube_channel_id=YT_ID, tiktok_client_key="ck",
+                               tiktok_client_secret="cs", tiktok_refresh_token="rt", instagram_token="ig",
+                               x_client_id="xid", x_refresh_token="xrt")
+        self.assertEqual([s.platform for s in cog.sources(GUILD_ID)],
+                         ["youtube", "tiktok", "instagram", "x", "discord"])
+        self.assertEqual(cog._tokens.path, self.data_dir / "helper" / "social_tokens.json")
+        cog._sources = None
+        cog.settings = replace(cog.settings, tiktok_client_key=None, instagram_token=None, x_client_id=None)
+        self.assertEqual([s.platform for s in cog.sources(GUILD_ID)], ["youtube", "discord"])
+
+    async def test_a_skipped_post_list_keeps_the_entries_and_announces_nothing(self) -> None:
+        cog = self._cog()
+        await cog.tick()
+        self.youtube.items.append(_item("youtube", "new", "Fresh upload", NOW + 60))
+        self.youtube.skip_items = True
+        await self._ticks(cog, 2)
+        text = _text(self.panel.edits[-1][1])
+        self.assertIn("An old video", text)
+        self.assertNotIn("Fresh upload", text)
+        self.assertEqual(self.news.sent, [])
+
+    async def test_sign_in_notices_show_on_the_card_and_in_the_status(self) -> None:
+        self.tiktok.notice = f"sign-in runs out <t:{int(NOW + 9 * DAY)}:R>"
+        cog = self._cog()
+        await cog.tick()
+        self.assertIn("🎵 **TikTok** · 128 followers\n-# ⚠️ sign-in runs out", _text(self.panel.sent[0]))
+        self.assertIn(f"TikTok sign-in runs out <t:{int(NOW + 9 * DAY)}:R>", cog.status_line())
+        self.tiktok.refused = "TikTok refused the sign-in (invalid_grant); sign in again"
+        self.tiktok.error = SourceError(self.tiktok.refused)
+        await self._ticks(cog)
+        self.assertIn("🎵 **TikTok** · 128 followers\n-# ⚠️ needs a new sign-in", _text(self.panel.edits[-1][1]))
+        self.assertIn("TikTok failing: TikTok refused the sign-in (invalid_grant)", cog.status_line())
 
     async def test_without_an_announce_channel_nothing_is_announced(self) -> None:
         cog = self._cog(announce_channel_id=None)
