@@ -31,6 +31,14 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from ..storage import atomic_write_json
+from .panel import (  # noqa: F401 - OLD_MESSAGE_EDIT_LIMIT, EDIT_TIMEOUT_SECONDS, SLOW_FOR_SECONDS re-exported
+    EDIT_TIMEOUT_SECONDS,
+    OLD_MESSAGE_EDIT_LIMIT,
+    SLOW_FOR_SECONDS,
+    Panel,
+    PanelMessage,
+    build_view,
+)
 
 if TYPE_CHECKING:
     from .bot import HelperBot
@@ -41,14 +49,8 @@ REQUEST_TIMEOUT_SECONDS = 10.0
 # The message is edited at least this often, so "updated <t:R>" never looks stale.
 REFRESH_SECONDS = 60
 _REFRESH_SLACK = 5
-# Discord limits edits to messages older than an hour (error 30046). After one, the panel is posted
-# again (a new message is editable) and refreshes less often for a while.
-OLD_MESSAGE_EDIT_LIMIT = 30046
+# After Discord's edit limit (see panel.py) the panel refreshes this often for SLOW_FOR_SECONDS.
 SLOW_REFRESH_SECONDS = 600
-SLOW_FOR_SECONDS = 3600
-# discord.py sleeps through a 429 and retries before it raises, so an edit stuck this long is rate limited
-# (most likely the old-message edit limit). It is cancelled and handled like error 30046.
-EDIT_TIMEOUT_SECONDS = 30.0
 DOWN_AFTER_FAILURES = 2
 BOARD_SIZE = 10
 LIST_CAP = 5
@@ -514,42 +516,6 @@ def render_week(board: dict[str, Any] | None) -> str | None:
 # --- The message ---------------------------------------------------------------
 
 
-@dataclass(frozen=True, slots=True)
-class Panel:
-    """What the message shows: sections split by dividers (each one or more text parts, spaced apart
-    without a divider), an optional link button and a footer."""
-
-    colour: int
-    blocks: tuple[tuple[str, ...], ...]
-    button_url: str | None
-    footer: str
-
-    def text_length(self) -> int:
-        return sum(len(part) for block in self.blocks for part in block) + len(self.footer)
-
-
-def build_view(panel: Panel) -> discord.ui.LayoutView:
-    """The layout card for a panel. Only link buttons, so the view never needs a callback."""
-    view = discord.ui.LayoutView(timeout=None)
-    container = discord.ui.Container(accent_colour=panel.colour)
-    for index, block in enumerate(panel.blocks):
-        if index:
-            container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.large))
-        for part_index, part in enumerate(block):
-            if part_index:
-                container.add_item(discord.ui.Separator(visible=False, spacing=discord.SeparatorSpacing.large))
-            container.add_item(discord.ui.TextDisplay(part))
-    if panel.button_url:
-        container.add_item(
-            discord.ui.ActionRow(
-                discord.ui.Button(style=discord.ButtonStyle.link, label="Full leaderboard", url=panel.button_url)
-            )
-        )
-    container.add_item(discord.ui.TextDisplay(panel.footer))
-    view.add_item(container)
-    return view
-
-
 def dotted_name(name: str, state: str) -> str | None:
     """The channel name with its leading status dot swapped for `state`'s ('🔴・live' -> '🟢・live').
     A name without a dot gets one plus a '・'. None while the state is unknown."""
@@ -663,9 +629,11 @@ class LiveStatusCog(commands.Cog):
         self._ok_at: dict[str, float] = {}
         self._last_key: Panel | None = None
         self._last_edit = 0.0
-        self._slow_until = 0.0
         self._last_error: str | None = None
-        self._discord_error: str | None = None
+        self._message = PanelMessage(
+            name="Overtime panel", layout=LAYOUT_VERSION, channel_id=self.channel_id, logger=LOGGER,
+            save=lambda: self.store.save(self.state), disable=self._disable,
+        )
         self._presence: str | None = None
         self._rename_task: asyncio.Task[None] | None = None
         self._last_rename = 0.0
@@ -710,7 +678,7 @@ class LiveStatusCog(commands.Cog):
             now = self._clock()
             await self._fetch(now)
             key = self.render(checked_at=None)
-            refresh = SLOW_REFRESH_SECONDS if now < self._slow_until else REFRESH_SECONDS
+            refresh = SLOW_REFRESH_SECONDS if now < self._message.slow_until else REFRESH_SECONDS
             due = (
                 force
                 or self.state.message_id is None
@@ -718,7 +686,7 @@ class LiveStatusCog(commands.Cog):
                 or key != self._last_key
                 or now - self._last_edit >= refresh - _REFRESH_SLACK
             )
-            if due and await self._publish(channel, self.render(checked_at=now), now):
+            if due and await self._message.publish(channel, build_view(self.render(checked_at=now)), self.state, now):
                 self._last_key, self._last_edit = key, now
             await self._update_presence()
             self._maybe_rename(channel, now)
@@ -739,7 +707,7 @@ class LiveStatusCog(commands.Cog):
             blocks = tuple(
                 tuple(p if len(p) <= share else p[: share - 1] + "…" for p in block) for block in panel.blocks
             )
-            panel = Panel(panel.colour, blocks, panel.button_url, panel.footer)
+            panel = Panel(panel.colour, blocks, panel.buttons, panel.footer)
         return panel
 
     def _render(self, checked_at: float | None, cap: int, results: int, highlights: bool) -> Panel:
@@ -773,7 +741,7 @@ class LiveStatusCog(commands.Cog):
         return Panel(
             _COLOURS.get(self.state.status, _COLOURS[STATE_UNKNOWN]),
             tuple(blocks),
-            self.board_url if "board" in self.panels else None,
+            (("Full leaderboard", self.board_url),) if "board" in self.panels else (),
             f"-# {footer}",
         )
 
@@ -832,54 +800,6 @@ class LiveStatusCog(commands.Cog):
             LOGGER.info("Overtime API: %s -> %s", self.state.status, status)
             self.state.status, self.state.since = status, now
             await self.store.save(self.state)
-
-    async def _publish(self, channel: Any, panel: Panel, now: float) -> bool:
-        view = build_view(panel)
-        current = self.state.message_id if self.state.layout == LAYOUT_VERSION else None
-        if current is not None:
-            try:
-                await asyncio.wait_for(channel.get_partial_message(current).edit(view=view), EDIT_TIMEOUT_SECONDS)
-                self._discord_error = None
-                return True
-            except TimeoutError:
-                LOGGER.warning("Editing the Overtime panel took over %.0f s (rate limited); posting it again",
-                               EDIT_TIMEOUT_SECONDS)
-                self._slow_until = now + SLOW_FOR_SECONDS
-            except discord.NotFound:
-                LOGGER.info("Overtime panel message %s is gone; posting a new one", current)
-                self.state.message_id = None
-            except discord.Forbidden as exc:
-                self._disable(f"no permission to edit in channel {self.channel_id} ({exc.text or exc.status})")
-                return False
-            except discord.HTTPException as exc:
-                if exc.code != OLD_MESSAGE_EDIT_LIMIT:
-                    self._discord_error = f"edit failed: HTTP {exc.status}"
-                    LOGGER.warning("Could not edit the Overtime panel: %s", exc)
-                    return False
-                LOGGER.warning("Discord limits edits to the old Overtime panel; posting it again")
-                self._slow_until = now + SLOW_FOR_SECONDS
-        # A new post: the first one, a deleted message, an older format or Discord's edit limit.
-        old = self.state.message_id
-        try:
-            message = await channel.send(view=view)
-        except discord.Forbidden as exc:
-            self._disable(f"no permission to post in channel {self.channel_id} ({exc.text or exc.status})")
-            return False
-        except discord.HTTPException as exc:
-            self._discord_error = f"post failed: HTTP {exc.status}"
-            LOGGER.warning("Could not post the Overtime panel: %s", exc)
-            return False
-        self._discord_error = None
-        self.state.message_id, self.state.layout = message.id, LAYOUT_VERSION
-        await self.store.save(self.state)
-        if old is not None and old != message.id:
-            try:  # deleted only after the new post worked, so the channel is never left empty
-                await channel.get_partial_message(old).delete()
-            except discord.NotFound:
-                pass
-            except discord.HTTPException as exc:
-                LOGGER.warning("Could not delete the old Overtime panel %s: %s", old, exc)
-        return True
 
     # --- Extras: presence and the channel's status dot ------------------------
 
@@ -947,9 +867,9 @@ class LiveStatusCog(commands.Cog):
             parts.append(f"updated <t:{int(self._last_edit)}:R>")
         if self._bad_ticks and self._last_error:
             parts.append(f"failing: {self._last_error}")
-        if self._discord_error:
-            parts.append(f"Discord {self._discord_error}")
-        if self._clock() < self._slow_until:
+        if self._message.error:
+            parts.append(f"Discord {self._message.error}")
+        if self._clock() < self._message.slow_until:
             parts.append(f"refreshing every {SLOW_REFRESH_SECONDS // 60} minutes after Discord's edit limit")
         if self.dot_off:
             parts.append(f"channel dot off: {self.dot_off}")

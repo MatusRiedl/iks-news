@@ -56,11 +56,12 @@ from market_digest_bot.helper.live_status import (
     render_week,
     short_rules,
 )
+from helper_fakes import CHANNEL_ID, GUILD_ID, NOW, Clock, FakeChannel
+from helper_fakes import container_of as _container
+from helper_fakes import http_error as _http_error
+from helper_fakes import view_text as _text
 
-GUILD_ID = 111
-CHANNEL_ID = 222
 OWNER_ID = 333
-NOW = 1_800_000_000.0
 
 
 def _board(players: int = 12) -> dict[str, Any]:
@@ -146,80 +147,6 @@ class FakeClient:
 
     async def aclose(self) -> None:
         self.closed = True
-
-
-def _http_error(cls: type[discord.HTTPException], status: int, code: int = 0) -> discord.HTTPException:
-    return cls(MagicMock(status=status, reason="x"), {"code": code, "message": "error"})
-
-
-def _text(view: discord.ui.LayoutView) -> str:
-    return "\n".join(item.content for item in view.walk_children() if isinstance(item, discord.ui.TextDisplay))
-
-
-def _container(view: discord.ui.LayoutView) -> discord.ui.Container:
-    return next(item for item in view.children if isinstance(item, discord.ui.Container))
-
-
-class FakePartial:
-    def __init__(self, channel: "FakeChannel", message_id: int) -> None:
-        self.channel, self.id = channel, message_id
-
-    async def edit(self, **kwargs: Any) -> None:
-        if self.channel.edit_hangs:  # discord.py sleeping through a long 429
-            await asyncio.Event().wait()
-        if self.channel.edit_error is not None:
-            raise self.channel.edit_error
-        if self.id not in self.channel.messages:
-            raise _http_error(discord.NotFound, 404)
-        self.channel.messages[self.id] = kwargs["view"]
-        self.channel.edits.append((self.id, kwargs["view"]))
-
-    async def delete(self) -> None:
-        if self.channel.messages.pop(self.id, None) is None:
-            raise _http_error(discord.NotFound, 404)
-        self.channel.deleted.append(self.id)
-
-
-class FakeChannel:
-    def __init__(self, guild_id: int = GUILD_ID, name: str = "🔴・overtime-live") -> None:
-        self.id = CHANNEL_ID
-        self.name = name
-        self.guild = SimpleNamespace(id=guild_id)
-        self.messages: dict[int, Any] = {}
-        self.sent: list[discord.ui.LayoutView] = []
-        self.edits: list[tuple[int, discord.ui.LayoutView]] = []
-        self.deleted: list[int] = []
-        self.renames: list[str] = []
-        self.edit_error: Exception | None = None
-        self.edit_hangs = False
-        self.send_error: Exception | None = None
-        self.rename_error: Exception | None = None
-        self._next_id = 1000
-
-    async def send(self, *, view: discord.ui.LayoutView) -> SimpleNamespace:
-        if self.send_error is not None:
-            raise self.send_error
-        self._next_id += 1
-        self.messages[self._next_id] = view
-        self.sent.append(view)
-        return SimpleNamespace(id=self._next_id)
-
-    async def edit(self, *, name: str, reason: str) -> None:  # a channel rename
-        if self.rename_error is not None:
-            raise self.rename_error
-        self.renames.append(name)
-        self.name = name
-
-    def get_partial_message(self, message_id: int) -> FakePartial:
-        return FakePartial(self, message_id)
-
-
-class Clock:
-    def __init__(self) -> None:
-        self.now = NOW
-
-    def __call__(self) -> float:
-        return self.now
 
 
 def _bot(
@@ -533,7 +460,7 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.data_dir = Path(self._tmp.name)
-        self.channel = FakeChannel()
+        self.channel = FakeChannel(name="🔴・overtime-live")
         self.client = FakeClient()
         self.clock = Clock()
 
@@ -658,7 +585,7 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         await cog.tick()
         self.channel.edit_hangs = True
         self.clock.now += 60
-        with patch("market_digest_bot.helper.live_status.EDIT_TIMEOUT_SECONDS", 0.01):
+        with patch("market_digest_bot.helper.panel.EDIT_TIMEOUT_SECONDS", 0.01):
             await cog.tick()
         self.assertEqual(len(self.channel.sent), 2)
         self.assertEqual(self.channel.deleted, [1001])
@@ -927,7 +854,7 @@ class BuildViewTests(unittest.TestCase):
     def test_view_has_no_timeout_and_no_callbacks(self) -> None:
         from market_digest_bot.helper.live_status import Panel
 
-        view = build_view(Panel(0x23A55A, (("a",), ("b", "c")), "https://example.com/board", "-# f"))
+        view = build_view(Panel(0x23A55A, (("a",), ("b", "c")), (("Full leaderboard", "https://example.com/board"),), "-# f"))
         self.assertIsNone(view.timeout)
         self.assertFalse(view.is_dispatchable())
         self.assertEqual(_text(view), "a\nb\nc\n-# f")
@@ -935,7 +862,7 @@ class BuildViewTests(unittest.TestCase):
     def test_sections_get_dividers_and_parts_get_blank_gaps(self) -> None:
         from market_digest_bot.helper.live_status import Panel
 
-        view = build_view(Panel(0x23A55A, (("a",), ("b", "c"), ("d",)), None, "-# f"))
+        view = build_view(Panel(0x23A55A, (("a",), ("b", "c"), ("d",)), (), "-# f"))
         kinds = [
             ("text", item.content) if isinstance(item, discord.ui.TextDisplay) else ("gap", item.visible, item.spacing)
             for item in _container(view).children
