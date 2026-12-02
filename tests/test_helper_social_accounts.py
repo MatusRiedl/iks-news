@@ -242,6 +242,17 @@ class TikTokTests(_SourceCase):
         await source.fetch()
         self.assertEqual(state["refreshes"], ["rft.env", "rft.env"])
 
+    async def test_a_transient_oauth_code_is_tried_again_next_poll(self) -> None:
+        state: dict[str, Any] = {"token_status": 400, "token_body": {"error": "temporarily_unavailable"}}
+        source, _ = self.source(state)
+        with self.assertRaises(SourceError) as caught:
+            await source.fetch()
+        self.assertEqual(str(caught.exception), "TikTok sign-in refresh failed (temporarily_unavailable)")
+        self.assertIsNone(source.refused)
+        state.pop("token_status")
+        await source.fetch()
+        self.assertEqual(len(state["refreshes"]), 2)
+
     async def test_an_invalid_access_token_is_replaced_on_the_next_poll(self) -> None:
         state: dict[str, Any] = {}
         source, _ = self.source(state)
@@ -416,9 +427,10 @@ def _x_routes(state: dict[str, Any]) -> dict[tuple[str, str], Handler]:
 
     def posts(request: httpx.Request) -> httpx.Response:
         state.setdefault("post_params", []).append(dict(request.url.params))
-        if state.get("old_fields_name") and "post.fields" in request.url.params:
-            return httpx.Response(400, json={"title": "Invalid Request", "detail": "post.fields is not valid",
-                                             "type": "about:blank"})
+        if state.get("refuse_name") in request.url.params:
+            return httpx.Response(400, json={"title": "Invalid Request", "detail": "not valid", "type": "about:blank"})
+        if state.get("ignore_name") in request.url.params:
+            return httpx.Response(200, json={"data": [{"id": "1860000000000000001", "text": "no fields"}]})
         if state.get("posts_status"):
             return httpx.Response(state["posts_status"], json={"title": "Too Many Requests", "type": "about:blank"})
         return httpx.Response(200, json={"data": [
@@ -445,7 +457,7 @@ class XTests(_SourceCase):
         self.assertEqual([(i.title, i.views) for i in snap.items or ()],
                          [("Game 7 overtime winner breakdown", 77), ("Older post", None)])
         self.assertEqual(snap.items[0].url, "https://x.com/OurChannel/status/1860000000000000001")
-        self.assertEqual(state["post_params"][0], {"max_results": "5", "post.fields": "created_at,public_metrics"})
+        self.assertEqual(state["post_params"][0], {"max_results": "5", "tweet.fields": "created_at,public_metrics"})
         self.assertEqual(state["refreshes"][0], {"grant_type": "refresh_token", "refresh_token": "xrt.env",
                                                  "client_id": "client-id"})
         self.assertEqual(state["token_auth"], [None])  # a public client sends no secret
@@ -471,16 +483,23 @@ class XTests(_SourceCase):
         await restarted.fetch()
         self.assertEqual(state["lookups"], 2)
 
-    async def test_the_old_fields_name_is_tried_after_a_400_and_remembered(self) -> None:
-        state: dict[str, Any] = {"old_fields_name": True}
+    async def test_the_other_fields_name_is_tried_after_a_400_and_remembered(self) -> None:
+        state: dict[str, Any] = {"refuse_name": "tweet.fields"}
         source, _ = self.source(state)
         snap = await source.fetch()
         self.assertEqual(len(snap.items or ()), 2)
-        self.assertEqual([("tweet.fields" in p) for p in state["post_params"]], [False, True])
+        self.assertEqual([("post.fields" in p) for p in state["post_params"]], [False, True])
         self.clock.now += HOUR
         await source.fetch()
-        self.assertTrue("tweet.fields" in state["post_params"][-1])
+        self.assertTrue("post.fields" in state["post_params"][-1])
         self.assertEqual(len(state["post_params"]), 3)
+
+    async def test_an_ignored_fields_name_is_noticed_by_the_missing_times(self) -> None:
+        state: dict[str, Any] = {"ignore_name": "tweet.fields"}
+        source, _ = self.source(state)
+        snap = await source.fetch()
+        self.assertEqual(len(snap.items or ()), 2)
+        self.assertEqual(source.memo["fields_param"], "post.fields")
 
     async def test_a_confidential_app_sends_its_secret_with_basic_auth(self) -> None:
         state: dict[str, Any] = {}
@@ -488,6 +507,7 @@ class XTests(_SourceCase):
         await source.fetch()
         expected = "Basic " + base64.b64encode(b"client-id:client-secret").decode()
         self.assertEqual(state["token_auth"], [expected])
+        self.assertEqual(state["refreshes"][0], {"grant_type": "refresh_token", "refresh_token": "xrt.env"})
 
     async def test_a_rate_limit_is_a_short_reason(self) -> None:
         state: dict[str, Any] = {"posts_status": 429}

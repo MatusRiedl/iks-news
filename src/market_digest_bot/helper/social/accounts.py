@@ -41,6 +41,9 @@ INSIGHTS_PAUSE_SECONDS = 86400  # after a refused views request, don't ask again
 X_POSTS_EVERY_SECONDS = 3600
 X_LOOKUP_EVERY_SECONDS = 86400
 _CADENCE_SLACK_SECONDS = 60
+# OAuth errors that mean the stored sign-in (or the app's credentials) will not work again. Anything else,
+# such as server_error or temporarily_unavailable, is tried again next poll.
+REFUSAL_CODES = frozenset({"invalid_grant", "invalid_client", "unauthorized_client"})
 
 _URL = re.compile(r"https?://\S+")
 _CODE = re.compile(r"[A-Za-z0-9_.]{1,60}")
@@ -85,8 +88,8 @@ def first_line(text: str) -> str:
 
 class RotatingSignIn:
     """Access tokens from a refresh token that the platform replaces on every refresh. The new refresh
-    token is saved before the access token is used. Only a clear refusal (HTTP 400/401 or an OAuth error
-    code) stops the source until the helper restarts; timeouts and server errors are tried again next poll."""
+    token is saved before the access token is used. Only a clear refusal (an OAuth code in REFUSAL_CODES,
+    or HTTP 401) stops the source until the helper restarts; anything else is tried again next poll."""
 
     def __init__(
         self,
@@ -139,7 +142,7 @@ class RotatingSignIn:
             self._access_until = now + (_count(body.get("expires_in")) or 3600)
             return access
         reason = error or f"HTTP {status}"
-        if status in (400, 401) or (status < 300 and error):
+        if error in REFUSAL_CODES or (status == 401 and not error):
             self.refused = f"{self.name} refused the sign-in ({reason}); sign in again"
             LOGGER.error("Social panel: %s", self.refused)
             raise SignInRefused(self.refused)
@@ -418,7 +421,9 @@ class XSource:
     Costs (owned reads): about $0.001 per post read and $0.010 per profile lookup, X dedupes per day."""
 
     platform = "x"
-    POST_FIELDS = ("post.fields", "tweet.fields")  # X's docs now say post.fields; older apps used tweet.fields
+    # X's guides say tweet.fields, its OpenAPI spec says post.fields. A wrong name may be refused (400) or
+    # ignored (posts without created_at), so the other name is tried in both cases and the one that works kept.
+    POST_FIELDS = ("tweet.fields", "post.fields")
 
     def __init__(
         self,
@@ -445,9 +450,10 @@ class XSource:
         return self.auth.refused
 
     async def _refresh(self, refresh_token: str) -> httpx.Response:
-        data = {"grant_type": "refresh_token", "refresh_token": refresh_token, "client_id": self._client_id}
-        auth = (self._client_id, self._client_secret) if self._client_secret else None
-        return await self.http.post(X_TOKEN_URL, data=data, auth=auth)
+        data = {"grant_type": "refresh_token", "refresh_token": refresh_token}
+        if self._client_secret:  # a confidential (Web App) client: Basic auth, no client_id in the body
+            return await self.http.post(X_TOKEN_URL, data=data, auth=(self._client_id, self._client_secret))
+        return await self.http.post(X_TOKEN_URL, data={**data, "client_id": self._client_id})
 
     def _load_memo(self) -> dict[str, Any]:
         try:
@@ -539,13 +545,18 @@ class XSource:
         for attempt, name in enumerate(names):
             params = {"max_results": str(RECENT_ITEMS), name: "created_at,public_metrics"}
             status, body = await self._get(f"/users/{self.memo['user_id']}/tweets", token, params)
-            if status != 400 or attempt:
+            if attempt or not (status == 400 or (status < 300 and _fields_ignored(body))):
                 break
         if status >= 300:
             raise SourceError(self._reason(status, body))
         self.memo.update({"fields_param": name, "posts_at": now})
         self._save_memo()
         return parse_x_posts(body.get("data"), self.memo.get("username"))
+
+
+def _fields_ignored(body: dict[str, Any]) -> bool:
+    posts = body.get("data")
+    return isinstance(posts, list) and bool(posts) and         not any(isinstance(p, dict) and p.get("created_at") for p in posts)
 
 
 def parse_x_posts(posts: Any, username: Any) -> tuple[Item, ...]:
