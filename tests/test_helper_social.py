@@ -13,21 +13,13 @@ from unittest.mock import AsyncMock, patch
 import discord
 import httpx
 
-from helper_fakes import CHANNEL_ID, GUILD_ID, NOW, Clock, FakeChannel, FakePartial, http_error
+from helper_fakes import CHANNEL_ID, GUILD_ID, NOW, Clock, FakeChannel, http_error
 from helper_fakes import view_text as _text
 from market_digest_bot.config import ConfigError
 from market_digest_bot.helper.config import DEFAULT_SOCIAL_INTERVAL_SECONDS, SocialSettings, parse_social_settings
 from market_digest_bot.helper.panel import build_view
 from market_digest_bot.helper.social.cog import SocialPanelCog
-from market_digest_bot.helper.social.render import (
-    Row,
-    build_announcement,
-    format_count,
-    group_clips,
-    render_panel,
-    render_row,
-    words,
-)
+from market_digest_bot.helper.social.render import Row, format_count, render_newest, render_panel, render_row
 from market_digest_bot.helper.social.sources import (
     DiscordSource,
     Item,
@@ -38,8 +30,7 @@ from market_digest_bot.helper.social.sources import (
 )
 
 OWNER_ID = 333
-ANNOUNCE_ID = 444
-ROLE_ID = 555
+VIDEO_ID = 444
 YT_ID = "UC" + "a" * 22
 HOUR = 3600
 DAY = 86400
@@ -50,10 +41,18 @@ def _iso(ts: float) -> str:
 
 
 def _item(platform: str, item_id: str, title: str, published: float, *, views: int | None = None,
-          caption: str | None = None, thumbnail: str | None = None) -> Item:
+          thumbnail: str | None = None) -> Item:
     return Item(platform=platform, id=item_id, title=title, url=f"https://example.com/{platform}/{item_id}",
-                published=published, views=views, caption=caption if caption is not None else title,
-                thumbnail=thumbnail)
+                published=published, views=views, thumbnail=thumbnail)
+
+
+def _gallery_urls(view: discord.ui.LayoutView) -> list[str]:
+    return [item.media.url for child in view.walk_children() if isinstance(child, discord.ui.MediaGallery)
+            for item in child.items]
+
+
+def _labels(view: discord.ui.LayoutView) -> list[str]:
+    return [b.label for b in view.walk_children() if isinstance(b, discord.ui.Button)]
 
 
 FEED = f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -131,10 +130,9 @@ class ConfigTests(unittest.TestCase):
     def test_full_settings(self) -> None:
         settings = self._parse(
             HELPER_SOCIAL_CHANNEL_ID="10", HELPER_SOCIAL_TITLE="Our socials", HELPER_SOCIAL_INTERVAL_SECONDS="600",
-            HELPER_SOCIAL_ANNOUNCE_CHANNEL_ID="11", HELPER_SOCIAL_ANNOUNCE_ROLE_ID="12",
-            HELPER_YOUTUBE_CHANNEL_ID=YT_ID, HELPER_YOUTUBE_API_KEY="key",
+            HELPER_SOCIAL_VIDEO_CHANNEL_ID="11", HELPER_YOUTUBE_CHANNEL_ID=YT_ID, HELPER_YOUTUBE_API_KEY="key",
         )
-        self.assertEqual(settings, SocialSettings(10, "Our socials", 600, 11, 12, YT_ID, "key", warnings=()))
+        self.assertEqual(settings, SocialSettings(10, "Our socials", 600, 11, YT_ID, "key", warnings=()))
 
     def test_signed_in_platforms(self) -> None:
         settings = self._parse(
@@ -166,11 +164,11 @@ class ConfigTests(unittest.TestCase):
     def test_other_mistakes_warn_and_stay_off(self) -> None:
         settings = self._parse(
             HELPER_SOCIAL_CHANNEL_ID="10", HELPER_SOCIAL_INTERVAL_SECONDS="60",
-            HELPER_SOCIAL_ANNOUNCE_CHANNEL_ID="#news", HELPER_YOUTUBE_CHANNEL_ID="@somechannel",
+            HELPER_SOCIAL_VIDEO_CHANNEL_ID="#news", HELPER_YOUTUBE_CHANNEL_ID="@somechannel",
             HELPER_YOUTUBE_API_KEY="key",
         )
         self.assertEqual(settings.interval_seconds, DEFAULT_SOCIAL_INTERVAL_SECONDS)
-        self.assertIsNone(settings.announce_channel_id)
+        self.assertIsNone(settings.video_channel_id)
         self.assertIsNone(settings.youtube_channel_id)
         self.assertIsNone(settings.youtube_api_key)
         self.assertEqual(settings.title, "On social")
@@ -238,39 +236,6 @@ class DiscordSourceTests(unittest.IsolatedAsyncioTestCase):
             await DiscordSource(bot, GUILD_ID).fetch()
 
 
-class GroupingTests(unittest.TestCase):
-    def test_words_ignore_links_hashtag_marks_and_filler(self) -> None:
-        self.assertEqual(words("The NHL 19 OT winner! #Hockey https://t.co/abc"), {"nhl19", "ot", "winner", "hockey"})
-
-    def test_same_title_on_two_platforms_is_one_clip(self) -> None:
-        yt = _item("youtube", "y", "92 goals: the record nobody gets near", NOW)
-        x = _item("x", "p", "x", NOW + 600, caption="92 goals: the record nobody gets near 🏒 https://t.co/abc")
-        self.assertEqual(group_clips([yt, x]), [[yt, x]])
-
-    def test_a_loose_caption_with_the_key_words_still_matches(self) -> None:
-        yt = _item("youtube", "y", "Game 7 overtime winner breakdown", NOW)
-        tt = _item("tiktok", "t", "That game 7 OT winner though", NOW + HOUR,
-                   caption="That game 7 OT winner though 🤯 #hockey #overtime #winner")
-        self.assertEqual(group_clips([yt, tt]), [[yt, tt]])
-
-    def test_different_clips_stay_apart(self) -> None:
-        yt = _item("youtube", "y", "Top 5 saves of the season", NOW)
-        tt = _item("tiktok", "t", "New jersey reveal day #hockey", NOW + 600)
-        self.assertEqual(len(group_clips([yt, tt])), 2)
-
-    def test_same_caption_far_apart_in_time_stays_apart(self) -> None:
-        yt = _item("youtube", "y", "Game 7 overtime winner", NOW)
-        tt = _item("tiktok", "t", "Game 7 overtime winner", NOW + 8 * HOUR)
-        self.assertEqual(len(group_clips([yt, tt])), 2)
-
-    def test_x_posts_never_start_a_clip_and_one_item_per_platform(self) -> None:
-        a = _item("youtube", "a", "Game 7 overtime winner", NOW)
-        b = _item("youtube", "b", "Game 7 overtime winner", NOW + 60)
-        lone_x = _item("x", "p", "Tickets on sale now", NOW)
-        groups = group_clips([a, b, lone_x])
-        self.assertEqual(groups, [[b], [a]])
-
-
 class RenderTests(unittest.TestCase):
     def test_counts_format(self) -> None:
         self.assertEqual([format_count(v) for v in (6, 9_999, 12_345, 123_456, 1_234_567)],
@@ -284,45 +249,53 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(render_row(Row("tiktok", (("followers", 5),), stale_since=NOW)),
                          f"🎵 **TikTok** · 5 followers\n-# last updated <t:{int(NOW)}:R>")
 
-    def test_card_has_only_given_rows_entries_buttons_and_no_totals(self) -> None:
+    def test_card_has_only_given_rows_youtube_entries_buttons_and_no_totals(self) -> None:
         rows = [Row("youtube", (("subscribers", 6), ("views", 472))), Row("discord", (("members", 489),))]
         items = [_item("youtube", "y", "Game 7 *overtime* winner", NOW - HOUR, views=2),
-                 _item("x", "p", "x", NOW - HOUR, caption="Game 7 overtime winner, watch it")]
+                 _item("youtube", "z", "Older clip", NOW - DAY)]
         panel = render_panel("Our socials", rows, items, {"youtube": "https://y", "x": "https://x",
                                                           "discord": "https://d"}, NOW)
         text = _text(build_view(panel))
         self.assertIn("## 📣 Our socials\n▶️ **YouTube** · 6 subscribers · 472 views\n💬 **Discord** · 489 members", text)
         self.assertNotIn("TikTok", text)
-        self.assertIn("**Game 7 \\*overtime\\* winner**", text)
-        self.assertIn(f"-# [YouTube](https://example.com/youtube/y) 2 views · [X](https://example.com/x/p) · "
-                      f"<t:{int(NOW - HOUR)}:R>", text)
+        self.assertIn(f"**Game 7 \\*overtime\\* winner**\n-# 2 views · <t:{int(NOW - HOUR)}:R> · "
+                      f"[Watch](https://example.com/youtube/y)\n**Older clip**\n-# <t:{int(NOW - DAY)}:R> · ", text)
         self.assertNotIn("total", text.lower())
         self.assertEqual(panel.buttons, (("YouTube", "https://y"), ("X", "https://x")))
+        self.assertIsNone(panel.image)
         self.assertTrue(text.endswith(f"-# Updated <t:{int(NOW)}:R>"))
 
-    def test_full_card_stays_far_under_the_limit(self) -> None:
-        rows = [Row(p, (("followers", 1_234_567), ("views", 9_876_543), ("videos", 999)), stale_since=NOW)
-                for p in ("youtube", "tiktok", "instagram", "x", "discord")]
-        items = []
-        for n in range(8):
-            for p in ("youtube", "tiktok", "instagram", "x"):
-                items.append(_item(p, f"{p}{n}", f"clip {n} " + "very long words " * 20, NOW - n * DAY,
-                                   views=123_456))
+    def test_full_card_shows_five_videos_and_stays_far_under_the_limit(self) -> None:
+        rows = [Row(p, (("followers", 1_234_567), ("views", 9_876_543), ("videos", 999)), stale_since=NOW,
+                    notice="sign-in runs out soon") for p in ("youtube", "tiktok", "instagram", "x", "discord")]
+        items = [_item("youtube", f"v{n}", f"clip {n} " + "very long words " * 20, NOW - n * DAY, views=123_456)
+                 for n in range(8)]
         panel = render_panel("T" * 100, rows, items, {}, NOW)
         self.assertLess(panel.text_length(), 3000)
-        self.assertEqual(_text(build_view(panel)).count("[Instagram]"), 5)
+        text = _text(build_view(panel))
+        self.assertEqual(text.count("[Watch]"), 5)
+        self.assertIn("**clip 0 ", text)
+        self.assertNotIn("**clip 5 ", text)
 
-    def test_announcement(self) -> None:
-        yt = _item("youtube", "y", "Game 7 overtime winner", NOW)
-        tt = _item("tiktok", "t", "game 7 ot winner", NOW)
-        view = build_announcement([yt, tt], role_id=ROLE_ID, has_thumbnail=True)
-        self.assertEqual(_text(view), f"### 🎬 New video\n**Game 7 overtime winner**\n<@&{ROLE_ID}>")
-        kinds = {type(item).__name__ for item in view.walk_children()}
-        self.assertIn("MediaGallery", kinds)
-        labels = [b.label for b in view.walk_children() if isinstance(b, discord.ui.Button)]
-        self.assertEqual(labels, ["Watch on YouTube", "TikTok"])
-        self.assertNotIn("MediaGallery", {type(i).__name__ for i in
-                                          build_announcement([yt], role_id=None, has_thumbnail=False).walk_children()})
+    def test_no_videos_yet(self) -> None:
+        panel = render_panel("Our socials", [Row("discord", (("members", 3),))], [], {}, NOW)
+        self.assertIn("### 🎬 Latest videos\nNone yet.", _text(build_view(panel)))
+
+    def test_newest_video_message(self) -> None:
+        item = _item("youtube", "y", "Game 7 overtime winner", NOW - HOUR, views=288,
+                     thumbnail="https://i.ytimg.com/vi/y/hq.jpg")
+        view = build_view(render_newest(item, NOW))
+        self.assertEqual(_text(view), f"### 🎬 Newest video\n**Game 7 overtime winner**\n"
+                                      f"-# 288 views · <t:{int(NOW - HOUR)}:R>\n-# Updated <t:{int(NOW)}:R>")
+        self.assertEqual(_gallery_urls(view), ["https://i.ytimg.com/vi/y/hq.jpg"])
+        self.assertEqual(_labels(view), ["Watch on YouTube"])
+
+    def test_newest_video_message_without_a_picture_or_a_video(self) -> None:
+        item = _item("youtube", "y", "Clip", NOW, thumbnail="http://insecure.example/p.jpg")
+        self.assertEqual(_gallery_urls(build_view(render_newest(item, NOW))), [])
+        empty = build_view(render_newest(None, NOW))
+        self.assertIn("### 🎬 Newest video\nNone yet.", _text(empty))
+        self.assertEqual((_gallery_urls(empty), _labels(empty)), ([], []))
 
 
 class FakeSource:
@@ -332,19 +305,14 @@ class FakeSource:
         self.counts = counts
         self.items = items or []
         self.error: Exception | None = None
-        self.skip_items = False
         self.notice: str | None = None
         self.refused: str | None = None
 
     async def fetch(self) -> Snapshot:
         if self.error is not None:
             raise self.error
-        items = None if self.skip_items else tuple(sorted(self.items, key=lambda i: i.published, reverse=True))
+        items = tuple(sorted(self.items, key=lambda i: i.published, reverse=True))
         return Snapshot(self.platform, self.counts, items, f"https://example.com/{self.platform}")
-
-
-def _image(request: httpx.Request) -> httpx.Response:
-    return httpx.Response(200, content=b"\xff\xd8 not really a jpeg", headers={"content-type": "image/jpeg"})
 
 
 class CogTests(unittest.IsolatedAsyncioTestCase):
@@ -352,13 +320,15 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.data_dir = Path(self._tmp.name)
         self.panel = FakeChannel()
-        self.news = FakeChannel(channel_id=ANNOUNCE_ID)
+        self.video = FakeChannel(channel_id=VIDEO_ID)
+        self.channels: dict[int, FakeChannel] = {CHANNEL_ID: self.panel, VIDEO_ID: self.video}
         self.clock = Clock()
         self.youtube = FakeSource("youtube", (("subscribers", 6), ("views", 472), ("videos", 4)),
-                                  [_item("youtube", "old", "An old video", NOW - 3 * DAY)])
-        self.tiktok = FakeSource("tiktok", (("followers", 128),), [_item("tiktok", "old", "old clip", NOW - 3 * DAY)])
+                                  [_item("youtube", "old", "An old video", NOW - 3 * DAY, views=40,
+                                         thumbnail="https://i.ytimg.com/vi/old/hq.jpg")])
+        self.tiktok = FakeSource("tiktok", (("followers", 128),))
         self.discord = FakeSource("discord", (("members", 489), ("online", 124)))
-        self.http = httpx.AsyncClient(transport=httpx.MockTransport(_image))
+        self.http = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(404)))
 
     async def asyncTearDown(self) -> None:
         await self.http.aclose()
@@ -366,15 +336,14 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
 
     def _cog(self, *, sources: list[FakeSource] | None = None, **settings: Any) -> SocialPanelCog:
         values = {"channel_id": CHANNEL_ID, "title": "Our socials", "interval_seconds": 900,
-                  "announce_channel_id": ANNOUNCE_ID, "announce_role_id": ROLE_ID, **settings}
+                  "video_channel_id": VIDEO_ID, "youtube_channel_id": YT_ID, **settings}
         config = SimpleNamespace(social=SocialSettings(**values), data_dir=self.data_dir,
                                  guild_ids=frozenset({GUILD_ID}), owner_id=OWNER_ID)
-        channels = {CHANNEL_ID: self.panel, ANNOUNCE_ID: self.news}
 
         async def wait_until_ready() -> None:
             return None
 
-        bot = SimpleNamespace(config=config, owner_name="Owner", get_channel=channels.get,
+        bot = SimpleNamespace(config=config, owner_name="Owner", get_channel=self.channels.get,
                               wait_until_ready=wait_until_ready)
         return SocialPanelCog(bot, sources=sources or [self.youtube, self.tiktok, self.discord], http=self.http,
                               clock=self.clock)
@@ -384,102 +353,126 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
             self.clock.now += 900
             await cog.tick()
 
-    async def test_first_poll_posts_the_card_and_announces_nothing(self) -> None:
+    async def test_first_poll_posts_the_card_and_the_newest_video(self) -> None:
         cog = self._cog()
         await cog.tick()
         self.assertEqual(len(self.panel.sent), 1)
         text = _text(self.panel.sent[0])
         self.assertIn("▶️ **YouTube** · 6 subscribers · 472 views · 4 videos", text)
+        self.assertIn("🎵 **TikTok** · 128 followers", text)
         self.assertIn("💬 **Discord** · 489 members · 124 online", text)
         self.assertIn("**An old video**", text)
-        self.assertEqual(self.news.sent, [])
+        self.assertEqual(len(self.video.sent), 1)
+        self.assertIn("### 🎬 Newest video\n**An old video**\n-# 40 views", _text(self.video.sent[0]))
+        self.assertEqual(_gallery_urls(self.video.sent[0]), ["https://i.ytimg.com/vi/old/hq.jpg"])
+        self.assertEqual(self.video.sent_extras, [{}])  # no file, no mentions
         self.assertTrue((self.data_dir / "helper" / "social_panel.json").exists())
 
-    async def test_a_new_video_is_announced_once_after_one_poll(self) -> None:
+    async def test_a_new_upload_edits_the_newest_video_message(self) -> None:
         cog = self._cog()
         await cog.tick()
         self.youtube.items.append(_item("youtube", "new", "Game 7 overtime winner", NOW + 60,
                                         thumbnail="https://i.ytimg.com/vi/new/hq.jpg"))
         await self._ticks(cog)
-        self.assertEqual(self.news.sent, [])  # waits one poll for cross-posts
+        self.assertEqual(len(self.video.sent), 1)  # edited, never posted again
+        message_id, view = self.video.edits[-1]
+        self.assertEqual(message_id, self.video_message_id(cog))
+        self.assertIn("**Game 7 overtime winner**", _text(view))
+        self.assertEqual(_gallery_urls(view), ["https://i.ytimg.com/vi/new/hq.jpg"])
+        self.assertIn("**Game 7 overtime winner**", _text(self.panel.edits[-1][1]))
+
+    def video_message_id(self, cog: SocialPanelCog) -> int | None:
+        return cog.state.video.message_id
+
+    async def test_the_saved_messages_are_edited_after_a_restart(self) -> None:
+        await self._cog().tick()
+        cog = self._cog()
+        await self._ticks(cog)
+        self.assertEqual((len(self.panel.sent), len(self.video.sent)), (1, 1))
+        self.assertEqual((len(self.panel.edits), len(self.video.edits)), (1, 1))
+
+    async def test_without_a_video_channel_only_the_card_is_kept(self) -> None:
+        cog = self._cog(video_channel_id=None)
+        await self._ticks(cog, 2)
+        self.assertEqual(self.video.sent, [])
+        self.assertEqual(len(self.panel.sent), 1)
+        self.assertIn("newest-video message off", cog.status_line())
+
+    async def test_the_newest_video_message_waits_for_youtube(self) -> None:
+        self.youtube.error = SourceError("YouTube HTTP 503")
+        cog = self._cog()
+        await cog.tick()
+        self.assertEqual(self.video.sent, [])
+        self.assertEqual(len(self.panel.sent), 1)
+        self.youtube.error = None
+        await self._ticks(cog)
+        self.assertEqual(len(self.video.sent), 1)
+
+    async def test_a_channel_without_videos_says_none_yet(self) -> None:
+        self.youtube.items = []
+        cog = self._cog()
+        await cog.tick()
+        self.assertIn("### 🎬 Newest video\nNone yet.", _text(self.video.sent[0]))
+
+    async def test_no_permission_in_the_video_channel_keeps_the_card_going(self) -> None:
+        self.video.send_error = http_error(discord.Forbidden, 403)
+        cog = self._cog()
+        await cog.tick()
+        self.assertEqual(len(self.panel.sent), 1)
+        self.assertIsNone(cog.disabled)
+        self.assertIn(f"no permission to post in channel {VIDEO_ID}", cog.video_off)
+        self.assertIn("newest-video message: no permission", cog.status_line())
+        self.video.send_error = None
+        await self._ticks(cog)
+        self.assertEqual(self.video.sent, [])  # off until /social_panel_repost
         self.assertEqual(len(self.panel.edits), 1)
+
+    async def test_a_missing_video_channel_is_tried_again(self) -> None:
+        del self.channels[VIDEO_ID]
+        cog = self._cog()
+        await cog.tick()
+        self.assertEqual(len(self.panel.sent), 1)
+        self.assertIn(f"newest-video message: channel {VIDEO_ID} not found", cog.status_line())
+        self.channels[VIDEO_ID] = self.video
         await self._ticks(cog)
-        self.assertEqual(len(self.news.sent), 1)
-        self.assertIn("**Game 7 overtime winner**", _text(self.news.sent[0]))
-        extras = self.news.sent_extras[0]
-        self.assertIsInstance(extras["file"], discord.File)
-        self.assertEqual([r.id for r in extras["allowed_mentions"].roles], [ROLE_ID])
-        self.assertFalse(extras["allowed_mentions"].everyone)
-        await self._ticks(cog, 2)
-        self.assertEqual(len(self.news.sent), 1)
+        self.assertEqual(len(self.video.sent), 1)
+        self.assertNotIn("not found", cog.status_line())
 
-    async def test_same_clip_in_one_poll_is_one_message(self) -> None:
+    async def test_repost_posts_both_messages_again(self) -> None:
         cog = self._cog()
         await cog.tick()
-        self.youtube.items.append(_item("youtube", "new", "Game 7 overtime winner breakdown", NOW + 60))
-        self.tiktok.items.append(_item("tiktok", "new", "x", NOW + 120,
-                                       caption="That game 7 OT winner though #hockey #overtime #winner"))
-        await self._ticks(cog, 2)
-        self.assertEqual(len(self.news.sent), 1)
-        labels = [b.label for b in self.news.sent[0].walk_children() if isinstance(b, discord.ui.Button)]
-        self.assertEqual(labels, ["Watch on YouTube", "TikTok"])
-        self.assertNotIn("file", self.news.sent_extras[0])  # no thumbnail URL on these items
+        old_card, old_video = cog.state.message_id, cog.state.video.message_id
+        interaction = SimpleNamespace(
+            user=SimpleNamespace(id=OWNER_ID),
+            response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+        await SocialPanelCog.social_panel_repost.callback(cog, interaction)
+        self.assertEqual((self.panel.deleted, self.video.deleted), ([old_card], [old_video]))
+        self.assertEqual((len(self.panel.sent), len(self.video.sent)), (2, 2))
+        self.assertEqual(interaction.followup.send.await_args.args[0],
+                         f"Posted in <#{CHANNEL_ID}>. Newest video in <#{VIDEO_ID}>.")
 
-    async def test_a_late_cross_post_edits_the_message(self) -> None:
-        cog = self._cog()
+    async def test_both_messages_can_share_the_card_channel(self) -> None:
+        cog = self._cog(video_channel_id=CHANNEL_ID)
         await cog.tick()
-        self.youtube.items.append(_item("youtube", "new", "Game 7 overtime winner breakdown", NOW + 60))
-        await self._ticks(cog, 2)
-        self.tiktok.items.append(_item("tiktok", "late", "x", NOW + 2000, caption="game 7 overtime winner #hockey"))
+        self.assertEqual(len(self.panel.sent), 2)
+        card_id, video_id = cog.state.message_id, cog.state.video.message_id
+        self.assertNotEqual(card_id, video_id)
         await self._ticks(cog)
-        self.assertEqual(len(self.news.sent), 1)
-        message_id, view = self.news.edits[-1]
-        self.assertEqual(message_id, 1001)
-        self.assertIn("TikTok", [b.label for b in view.walk_children() if isinstance(b, discord.ui.Button)])
-
-    async def test_a_refused_picture_in_an_edit_still_adds_the_link(self) -> None:
-        cog = self._cog()
-        await cog.tick()
-        self.youtube.items.append(_item("youtube", "new", "Game 7 overtime winner breakdown", NOW + 60,
-                                        thumbnail="https://i.example.com/new.jpg"))
-        await self._ticks(cog, 2)
-        self.assertIn("file", self.news.sent_extras[0])
-        original = FakePartial.edit
-
-        async def edit(partial: FakePartial, **kwargs: Any) -> None:
-            if any(isinstance(c, discord.ui.MediaGallery) for c in kwargs["view"].walk_children()):
-                raise http_error(discord.HTTPException, 400)
-            await original(partial, **kwargs)
-
-        self.tiktok.items.append(_item("tiktok", "late", "x", NOW + 2000, caption="game 7 overtime winner #hockey"))
-        with patch.object(FakePartial, "edit", edit):
-            await self._ticks(cog)
-        _, view = self.news.edits[-1]
-        self.assertIn("TikTok", [b.label for b in view.walk_children() if isinstance(b, discord.ui.Button)])
-        self.assertFalse(any(isinstance(c, discord.ui.MediaGallery) for c in view.walk_children()))
-
-    async def test_old_or_many_new_videos(self) -> None:
-        cog = self._cog()
-        await cog.tick()
-        self.youtube.items.append(_item("youtube", "stale", "Found late", NOW - 2 * DAY))
-        self.youtube.items += [_item("youtube", f"n{i}", f"Clip number {i}", NOW + i) for i in range(5)]
-        await self._ticks(cog, 2)
-        self.assertEqual(len(self.news.sent), 3)
-        await self._ticks(cog)
-        self.assertEqual(len(self.news.sent), 5)
-        titles = "\n".join(_text(v) for v in self.news.sent)
-        self.assertNotIn("Found late", titles)
-        self.assertLess(titles.index("Clip number 0"), titles.index("Clip number 2"))
-
-    async def test_a_platform_added_later_does_not_announce_its_old_videos(self) -> None:
-        await self._cog(sources=[self.youtube, self.discord]).tick()
-        cog = self._cog()  # the owner adds TikTok and restarts
-        await self._ticks(cog, 2)
-        self.assertEqual(self.news.sent, [])
-        self.assertEqual(len(self.panel.sent), 1)  # the saved message is edited, not posted again
-        self.tiktok.items.append(_item("tiktok", "new", "Fresh clip", self.clock.now + 10))
-        await self._ticks(cog, 2)
-        self.assertEqual(len(self.news.sent), 1)
+        self.assertEqual(len(self.panel.sent), 2)  # both edited in place
+        edits = dict(self.panel.edits)
+        self.assertIn("📣 Our socials", _text(edits[card_id]))
+        self.assertIn("🎬 Newest video", _text(edits[video_id]))
+        interaction = SimpleNamespace(
+            user=SimpleNamespace(id=OWNER_ID),
+            response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+        await SocialPanelCog.social_panel_repost.callback(cog, interaction)
+        self.assertEqual(sorted(self.panel.deleted), sorted([card_id, video_id]))
+        self.assertEqual(len(self.panel.sent), 4)
+        self.assertEqual(self.video.sent, [])
 
     async def test_a_failing_source_keeps_its_numbers_and_the_others_update(self) -> None:
         cog = self._cog()
@@ -525,17 +518,6 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         cog.settings = replace(cog.settings, tiktok_client_key=None, instagram_token=None, x_client_id=None)
         self.assertEqual([s.platform for s in cog.sources(GUILD_ID)], ["youtube", "discord"])
 
-    async def test_a_skipped_post_list_keeps_the_entries_and_announces_nothing(self) -> None:
-        cog = self._cog()
-        await cog.tick()
-        self.youtube.items.append(_item("youtube", "new", "Fresh upload", NOW + 60))
-        self.youtube.skip_items = True
-        await self._ticks(cog, 2)
-        text = _text(self.panel.edits[-1][1])
-        self.assertIn("An old video", text)
-        self.assertNotIn("Fresh upload", text)
-        self.assertEqual(self.news.sent, [])
-
     async def test_sign_in_notices_show_on_the_card_and_in_the_status(self) -> None:
         self.tiktok.notice = f"sign-in runs out <t:{int(NOW + 9 * DAY)}:R>"
         cog = self._cog()
@@ -547,15 +529,6 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         await self._ticks(cog)
         self.assertIn("🎵 **TikTok** · 128 followers\n-# ⚠️ needs a new sign-in", _text(self.panel.edits[-1][1]))
         self.assertIn("TikTok failing: TikTok refused the sign-in (invalid_grant)", cog.status_line())
-
-    async def test_without_an_announce_channel_nothing_is_announced(self) -> None:
-        cog = self._cog(announce_channel_id=None)
-        await cog.tick()
-        self.youtube.items.append(_item("youtube", "new", "Fresh", NOW + 60))
-        await self._ticks(cog, 2)
-        self.assertEqual(self.news.sent, [])
-        self.assertEqual(cog.state.pending, [])
-        self.assertIn("new-video messages off", cog.status_line())
 
     async def test_stats_older_than_30_days_are_dropped(self) -> None:
         cog = self._cog()

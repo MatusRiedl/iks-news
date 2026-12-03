@@ -5,7 +5,7 @@ channel: it edits the message in place, and posts it again when that is not poss
 it has an older format, or Discord refuses edits to messages older than an hour). The old message is deleted
 only after the new post worked, so the channel is never left empty.
 
-Used by the Overtime server panel (`live_status.py`).
+Used by the Overtime server panel (`live_status.py`) and the social panel (`social/cog.py`).
 """
 from __future__ import annotations
 
@@ -29,12 +29,14 @@ EDIT_TIMEOUT_SECONDS = 30.0
 @dataclass(frozen=True, slots=True)
 class Panel:
     """What the message shows: sections split by dividers (each one or more text parts, spaced apart
-    without a divider), link buttons as (label, url) in one row, and a footer."""
+    without a divider), an optional picture (an https URL that stays valid), link buttons as (label, url)
+    in one row, and a footer."""
 
     colour: int
     blocks: tuple[tuple[str, ...], ...]
     buttons: tuple[tuple[str, str], ...]
     footer: str
+    image: str | None = None
 
     def text_length(self) -> int:
         return sum(len(part) for block in self.blocks for part in block) + len(self.footer)
@@ -51,6 +53,8 @@ def build_view(panel: Panel) -> discord.ui.LayoutView:
             if part_index:
                 container.add_item(discord.ui.Separator(visible=False, spacing=discord.SeparatorSpacing.large))
             container.add_item(discord.ui.TextDisplay(part))
+    if panel.image:
+        container.add_item(discord.ui.MediaGallery(discord.MediaGalleryItem(panel.image)))
     if panel.buttons:
         container.add_item(
             discord.ui.ActionRow(

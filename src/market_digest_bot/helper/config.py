@@ -134,9 +134,8 @@ class SocialSettings:
     channel_id: int
     title: str = DEFAULT_SOCIAL_TITLE
     interval_seconds: int = DEFAULT_SOCIAL_INTERVAL_SECONDS
-    # New-video messages go here; off while None. The role, if set, is pinged in them.
-    announce_channel_id: int | None = None
-    announce_role_id: int | None = None
+    # A second message, kept in this channel, that always shows the newest YouTube video; off while None.
+    video_channel_id: int | None = None
     youtube_channel_id: str | None = None
     # Without a key the YouTube row has no subscriber or view counts (the public feed has none).
     youtube_api_key: str | None = field(default=None, repr=False)  # kept out of logs and tracebacks
@@ -255,8 +254,7 @@ def parse_social_settings() -> SocialSettings | None:
         channel_id=channel_id,
         title=os.getenv("HELPER_SOCIAL_TITLE", "").strip()[:100] or DEFAULT_SOCIAL_TITLE,
         interval_seconds=interval,
-        announce_channel_id=optional_id("HELPER_SOCIAL_ANNOUNCE_CHANNEL_ID"),
-        announce_role_id=optional_id("HELPER_SOCIAL_ANNOUNCE_ROLE_ID"),
+        video_channel_id=optional_id("HELPER_SOCIAL_VIDEO_CHANNEL_ID"),
         youtube_channel_id=youtube_channel_id,
         youtube_api_key=youtube_api_key,
         tiktok_client_key=tiktok["HELPER_TIKTOK_CLIENT_KEY"] if tiktok_on else None,

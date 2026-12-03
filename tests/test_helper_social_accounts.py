@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import base64
-import json
 import os
 import stat
 import tempfile
@@ -22,6 +21,7 @@ from market_digest_bot.helper.social.accounts import (
     SignInRefused,
     TikTokSource,
     XSource,
+    tiktok_profile,
 )
 from market_digest_bot.helper.social.render import Row, render_panel, render_row
 from market_digest_bot.helper.social.sources import Item, SourceError, new_http_client
@@ -162,28 +162,16 @@ def _tiktok_routes(state: dict[str, Any]) -> dict[tuple[str, str], Handler]:
 
     def user(request: httpx.Request) -> httpx.Response:
         state.setdefault("bearers", []).append(request.headers["Authorization"])
+        state.setdefault("user_fields", []).append(request.url.params.get("fields"))
         if state.get("user_error"):
             return httpx.Response(401, json={"data": {}, "error": {"code": state.pop("user_error"), "message": ""}})
         return httpx.Response(200, json={
-            "data": {"user": {"display_name": "Our Channel", "follower_count": 128, "likes_count": 2400,
-                              "video_count": 9}},
+            "data": {"user": {"username": "ourchannel", "profile_deep_link": "https://vm.tiktok.com/ZM0000000/",
+                              "follower_count": 128, "likes_count": 2400, "video_count": 9}},
             "error": {"code": "ok", "message": "", "log_id": "1"},
         })
 
-    def videos(request: httpx.Request) -> httpx.Response:
-        state["video_body"] = json.loads(request.content)
-        return httpx.Response(200, json={"data": {"videos": [
-            {"id": "7300000000000000001", "title": "", "video_description": "Game 7 overtime winner breakdown #nhl19",
-             "create_time": int(NOW - HOUR), "share_url": "https://www.tiktok.com/@ourchannel/video/7300000000000000001",
-             "view_count": 310, "cover_image_url": "https://p16.example.com/cover.jpeg"},
-            {"id": "7300000000000000000", "title": "Older clip", "video_description": "",
-             "create_time": int(NOW - 3 * DAY), "share_url": "https://www.tiktok.com/@ourchannel/video/7300000000000000000",
-             "view_count": 12},
-            {"id": "", "create_time": 1},  # skipped
-        ], "cursor": 1, "has_more": False}, "error": {"code": "ok", "message": "", "log_id": "2"}})
-
-    return {("POST", "/v2/oauth/token/"): token, ("GET", "/v2/user/info/"): user,
-            ("POST", "/v2/video/list/"): videos}
+    return {("POST", "/v2/oauth/token/"): token, ("GET", "/v2/user/info/"): user}
 
 
 class TikTokTests(_SourceCase):
@@ -191,20 +179,24 @@ class TikTokTests(_SourceCase):
         api = Api(_tiktok_routes(state))
         return TikTokSource(self.http(api), self.store, "ck", "cs", "rft.env", clock=self.clock), api
 
-    async def test_fetch_refreshes_saves_the_new_token_and_reads_counts_and_videos(self) -> None:
+    async def test_fetch_refreshes_saves_the_new_token_and_reads_the_profile(self) -> None:
         state: dict[str, Any] = {}
-        source, _ = self.source(state)
+        source, api = self.source(state)
         snap = await source.fetch()
         self.assertEqual(state["refreshes"], ["rft.env"])
         self.assertEqual(state["bearers"], ["Bearer act.1"])
-        self.assertEqual(state["video_body"], {"max_count": 5})
+        self.assertEqual(state["user_fields"], ["username,profile_deep_link,follower_count,likes_count,video_count"])
         self.assertEqual(snap.counts, (("followers", 128), ("likes", 2400), ("videos", 9)))
         self.assertEqual(snap.profile_url, "https://www.tiktok.com/@ourchannel")
-        self.assertEqual([i.title for i in snap.items], ["Game 7 overtime winner breakdown #nhl19", "Older clip"])
-        self.assertEqual(snap.items[0].views, 310)
-        self.assertEqual(snap.items[0].thumbnail, "https://p16.example.com/cover.jpeg")
+        self.assertEqual(snap.items, ())
+        self.assertEqual([r.url.path for r in api.requests], ["/v2/oauth/token/", "/v2/user/info/"])
         self.assertEqual(TokenStore(self.data / "social_tokens.json").get("tiktok", "rft.env").token, "rft.1")
         self.assertIsNone(source.notice)
+
+    def test_profile_link_falls_back_to_the_deep_link(self) -> None:
+        self.assertEqual(tiktok_profile({"username": "bad name!", "profile_deep_link": "https://vm.tiktok.com/Z/"}),
+                         "https://vm.tiktok.com/Z/")
+        self.assertIsNone(tiktok_profile({"profile_deep_link": "http://vm.tiktok.com/Z/"}))
 
     async def test_the_access_token_is_reused_until_it_nearly_runs_out(self) -> None:
         state: dict[str, Any] = {}
@@ -285,37 +277,6 @@ def _instagram_routes(state: dict[str, Any]) -> dict[tuple[str, str], Handler]:
         return httpx.Response(200, json={"user_id": "1784", "username": "our_channel", "followers_count": 96,
                                          "media_count": 11, "id": "1784"})
 
-    def media(request: httpx.Request) -> httpx.Response:
-        check_token(request)
-        fields = request.url.params["fields"]
-        state.setdefault("media_fields", []).append(fields)
-        if state.get("no_caption") and "caption" in fields:
-            return httpx.Response(400, json={"error": {"message": "Tried accessing nonexisting field (caption)",
-                                                       "type": "OAuthException", "code": 100}})
-        rows = [
-            {"id": "m3", "media_type": "IMAGE", "media_product_type": "FEED", "permalink": "https://www.instagram.com/p/m3/",
-             "timestamp": _iso(NOW - 600, instagram=True), "like_count": 4, "caption": "A photo"},
-            {"id": "m2", "media_type": "VIDEO", "media_product_type": "REELS",
-             "permalink": "https://www.instagram.com/reel/m2/", "timestamp": _iso(NOW - HOUR, instagram=True),
-             "thumbnail_url": "https://scontent.example.com/m2.jpg", "like_count": 45,
-             "caption": "Game 7 overtime winner, frame by frame\n#nhl19 #hockey"},
-            {"id": "m1", "media_type": "VIDEO", "media_product_type": "REELS",
-             "permalink": "https://www.instagram.com/reel/m1/", "timestamp": _iso(NOW - 2 * DAY, instagram=True),
-             "like_count": 9, "caption": "Older reel"},
-        ]
-        if "caption" not in fields:
-            rows = [{k: v for k, v in row.items() if k not in ("caption", "media_product_type")} for row in rows]
-        return httpx.Response(200, json={"data": rows, "paging": {}})
-
-    def insights(request: httpx.Request) -> httpx.Response:
-        check_token(request)
-        state.setdefault("insights", []).append(request.url.path)
-        if state.get("no_views"):
-            return httpx.Response(400, json={"error": {"message": "metric not supported", "code": 100}})
-        views = {"m2": 1200, "m1": 300}[request.url.path.split("/")[2]]
-        return httpx.Response(200, json={"data": [{"name": "views", "period": "lifetime", "values": [{"value": views}],
-                                                   "title": "Views", "id": "x"}]})
-
     def refresh(request: httpx.Request) -> httpx.Response:
         state.setdefault("refreshed_with", []).append(request.url.params["access_token"])
         if state.get("refresh_error"):
@@ -323,8 +284,7 @@ def _instagram_routes(state: dict[str, Any]) -> dict[tuple[str, str], Handler]:
         return httpx.Response(200, json={"access_token": "IG.renewed", "token_type": "bearer",
                                          "expires_in": 60 * DAY})
 
-    return {("GET", "/v27.0/me"): me, ("GET", "/v27.0/me/media"): media, ("GET", "/v27.0/m2/insights"): insights,
-            ("GET", "/v27.0/m1/insights"): insights, ("GET", "/refresh_access_token"): refresh}
+    return {("GET", "/v27.0/me"): me, ("GET", "/refresh_access_token"): refresh}
 
 
 class InstagramTests(_SourceCase):
@@ -332,41 +292,16 @@ class InstagramTests(_SourceCase):
         api = Api(_instagram_routes(state))
         return InstagramSource(self.http(api), self.store, "IG.env", clock=self.clock), api
 
-    async def test_fetch_reads_the_profile_reels_and_their_views(self) -> None:
+    async def test_fetch_reads_the_profile_only(self) -> None:
         state: dict[str, Any] = {}
-        source, _ = self.source(state)
+        source, api = self.source(state)
         snap = await source.fetch()
         self.assertEqual(snap.counts, (("followers", 96), ("posts", 11)))
         self.assertEqual(snap.profile_url, "https://www.instagram.com/our_channel/")
-        self.assertEqual([(i.id, i.title, i.views, i.likes) for i in snap.items], [
-            ("m2", "Game 7 overtime winner, frame by frame", 1200, 45), ("m1", "Older reel", 300, 9)])
-        self.assertEqual(snap.items[0].published, NOW - HOUR)
-        self.assertIn("#nhl19", snap.items[0].caption)
-        self.assertEqual(set(state["tokens"]), {"IG.env"})
+        self.assertEqual(snap.items, ())
+        self.assertEqual([r.url.path for r in api.requests], ["/v27.0/me"])
+        self.assertEqual(state["tokens"], ["IG.env"])
         self.assertNotIn("refreshed_with", state)  # a new token is renewed after a day, not at once
-
-    async def test_without_caption_fields_reels_are_found_by_media_type(self) -> None:
-        state: dict[str, Any] = {"no_caption": True}
-        source, _ = self.source(state)
-        snap = await source.fetch()
-        self.assertEqual([(i.id, i.title) for i in snap.items], [("m2", "Instagram Reel"), ("m1", "Instagram Reel")])
-        await source.fetch()
-        self.assertEqual(len(state["media_fields"]), 3)  # the refused fields are asked for only once
-        self.assertNotIn("caption", state["media_fields"][-1])
-
-    async def test_refused_views_show_likes_and_are_not_asked_again_for_a_day(self) -> None:
-        state: dict[str, Any] = {"no_views": True}
-        source, _ = self.source(state)
-        snap = await source.fetch()
-        self.assertEqual([(i.views, i.likes) for i in snap.items], [(None, 45), (None, 9)])
-        self.assertEqual(len(state["insights"]), 1)
-        self.clock.now += HOUR
-        await source.fetch()
-        self.assertEqual(len(state["insights"]), 1)
-        state["no_views"] = False
-        self.clock.now += DAY
-        snap = await source.fetch()
-        self.assertEqual(snap.items[0].views, 1200)
 
     async def test_the_token_is_renewed_after_a_day_then_weekly(self) -> None:
         state: dict[str, Any] = {}
@@ -421,25 +356,14 @@ def _x_routes(state: dict[str, Any]) -> dict[tuple[str, str], Handler]:
 
     def me(request: httpx.Request) -> httpx.Response:
         state["lookups"] = state.get("lookups", 0) + 1
+        state.setdefault("me_params", []).append(dict(request.url.params))
+        if state.get("me_status"):
+            return httpx.Response(state["me_status"], json={"title": "Too Many Requests", "type": "about:blank"})
         return httpx.Response(200, json={"data": {"id": "42", "name": "Our Channel", "username": "OurChannel",
                                                   "public_metrics": {"followers_count": 14, "following_count": 3,
                                                                      "post_count": 3, "listed_count": 0}}})
 
-    def posts(request: httpx.Request) -> httpx.Response:
-        state.setdefault("post_params", []).append(dict(request.url.params))
-        if state.get("refuse_name") in request.url.params:
-            return httpx.Response(400, json={"title": "Invalid Request", "detail": "not valid", "type": "about:blank"})
-        if state.get("ignore_name") in request.url.params:
-            return httpx.Response(200, json={"data": [{"id": "1860000000000000001", "text": "no fields"}]})
-        if state.get("posts_status"):
-            return httpx.Response(state["posts_status"], json={"title": "Too Many Requests", "type": "about:blank"})
-        return httpx.Response(200, json={"data": [
-            {"id": "1860000000000000001", "text": "Game 7 overtime winner breakdown https://t.co/abc",
-             "created_at": _iso(NOW - HOUR), "public_metrics": {"impression_count": 77, "like_count": 2}},
-            {"id": "1860000000000000000", "text": "Older post", "created_at": _iso(NOW - 2 * DAY)},
-        ], "meta": {"result_count": 2}})
-
-    return {("POST", "/2/oauth2/token"): token, ("GET", "/2/users/me"): me, ("GET", "/2/users/42/tweets"): posts}
+    return {("POST", "/2/oauth2/token"): token, ("GET", "/2/users/me"): me}
 
 
 class XTests(_SourceCase):
@@ -448,58 +372,36 @@ class XTests(_SourceCase):
         return XSource(self.http(api), self.store, "client-id", secret, "xrt.env", self.data / "social_x.json",
                        clock=self.clock), api
 
-    async def test_first_fetch_reads_followers_and_posts(self) -> None:
+    async def test_first_fetch_reads_the_profile(self) -> None:
         state: dict[str, Any] = {}
-        source, _ = self.source(state)
+        source, api = self.source(state)
         snap = await source.fetch()
         self.assertEqual(snap.counts, (("followers", 14), ("posts", 3)))
         self.assertEqual(snap.profile_url, "https://x.com/OurChannel")
-        self.assertEqual([(i.title, i.views) for i in snap.items or ()],
-                         [("Game 7 overtime winner breakdown", 77), ("Older post", None)])
-        self.assertEqual(snap.items[0].url, "https://x.com/OurChannel/status/1860000000000000001")
-        self.assertEqual(state["post_params"][0], {"max_results": "5", "tweet.fields": "created_at,public_metrics"})
+        self.assertEqual(snap.items, ())
+        self.assertEqual(state["me_params"], [{"user.fields": "public_metrics"}])
+        self.assertEqual([r.url.path for r in api.requests], ["/2/oauth2/token", "/2/users/me"])
         self.assertEqual(state["refreshes"][0], {"grant_type": "refresh_token", "refresh_token": "xrt.env",
                                                  "client_id": "client-id"})
         self.assertEqual(state["token_auth"], [None])  # a public client sends no secret
         self.assertEqual(self.store.get("x", "xrt.env").token, "xrt.1")
 
-    async def test_posts_are_read_hourly_and_followers_daily_even_across_a_restart(self) -> None:
+    async def test_the_profile_is_read_once_a_day_even_across_a_restart(self) -> None:
         state: dict[str, Any] = {}
         source, api = self.source(state)
         await source.fetch()
         self.clock.now += 15 * 60
         snap = await source.fetch()
-        self.assertIsNone(snap.items)  # nothing read: the card keeps its posts
-        self.assertEqual(snap.counts, (("followers", 14), ("posts", 3)))
-        self.assertEqual(len(api.requests), 3)
+        self.assertEqual(snap.counts, (("followers", 14), ("posts", 3)))  # from the memo, nothing read
+        self.assertEqual(len(api.requests), 2)
         restarted, api2 = self.source(state)
-        self.clock.now += 15 * 60
-        self.assertIsNone((await restarted.fetch()).items)
+        self.clock.now += 6 * HOUR
+        snap = await restarted.fetch()
+        self.assertEqual((snap.counts, snap.profile_url), ((("followers", 14), ("posts", 3)), "https://x.com/OurChannel"))
         self.assertEqual(api2.requests, [])
-        self.clock.now += 30 * 60  # an hour after the first read
-        self.assertIsNotNone((await restarted.fetch()).items)
-        self.assertEqual((state["lookups"], len(state["post_params"])), (1, 2))
         self.clock.now += DAY
         await restarted.fetch()
         self.assertEqual(state["lookups"], 2)
-
-    async def test_the_other_fields_name_is_tried_after_a_400_and_remembered(self) -> None:
-        state: dict[str, Any] = {"refuse_name": "tweet.fields"}
-        source, _ = self.source(state)
-        snap = await source.fetch()
-        self.assertEqual(len(snap.items or ()), 2)
-        self.assertEqual([("post.fields" in p) for p in state["post_params"]], [False, True])
-        self.clock.now += HOUR
-        await source.fetch()
-        self.assertTrue("post.fields" in state["post_params"][-1])
-        self.assertEqual(len(state["post_params"]), 3)
-
-    async def test_an_ignored_fields_name_is_noticed_by_the_missing_times(self) -> None:
-        state: dict[str, Any] = {"ignore_name": "tweet.fields"}
-        source, _ = self.source(state)
-        snap = await source.fetch()
-        self.assertEqual(len(snap.items or ()), 2)
-        self.assertEqual(source.memo["fields_param"], "post.fields")
 
     async def test_a_confidential_app_sends_its_secret_with_basic_auth(self) -> None:
         state: dict[str, Any] = {}
@@ -510,7 +412,7 @@ class XTests(_SourceCase):
         self.assertEqual(state["refreshes"][0], {"grant_type": "refresh_token", "refresh_token": "xrt.env"})
 
     async def test_a_rate_limit_is_a_short_reason(self) -> None:
-        state: dict[str, Any] = {"posts_status": 429}
+        state: dict[str, Any] = {"me_status": 429}
         source, _ = self.source(state)
         with self.assertRaises(SourceError) as caught:
             await source.fetch()
@@ -525,27 +427,16 @@ class CardTests(unittest.TestCase):
         self.assertEqual(render_row(Row("tiktok", (("followers", 5),), notice="needs a new sign-in")),
                          "🎵 **TikTok** · 5 followers\n-# ⚠️ needs a new sign-in")
 
-    def test_long_links_on_every_platform_stay_under_discords_limit(self) -> None:
+    def test_long_links_stay_under_discords_limit(self) -> None:
         long = "https://www.example.com/" + "a" * 400
-        items = []
-        for n in range(5):
-            published = NOW - n * DAY
-            for platform in ("youtube", "tiktok", "instagram", "x"):
-                items.append(Item(platform=platform, id=f"{platform}{n}", title=f"Clip number {n} overtime winner",
-                                  url=f"{long}/{platform}/{n}", published=published, views=1234,
-                                  caption=f"Clip number {n} overtime winner"))
+        items = [Item(platform="youtube", id=f"y{n}", title=f"Clip number {n} overtime winner",
+                      url=f"{long}/{n}", published=NOW - n * DAY, views=1234) for n in range(8)]
         rows = [Row(p, (("followers", 1_234_567), ("views", 9_876_543))) for p in
                 ("youtube", "tiktok", "instagram", "x", "discord")]
         panel = render_panel("Our socials", rows, items, {}, NOW)
         self.assertLessEqual(panel.text_length(), 3800)
-        self.assertIn("Clip number 0", panel.blocks[1][0])  # the newest stays, older ones drop
-        self.assertNotIn("Clip number 4", panel.blocks[1][0])
-
-    def test_instagram_likes_show_when_views_are_missing(self) -> None:
-        item = Item(platform="instagram", id="m", title="A reel", url="https://www.instagram.com/reel/m/",
-                    published=NOW, likes=45)
-        panel = render_panel("Our socials", [], [item], {}, NOW)
-        self.assertIn("[Instagram](https://www.instagram.com/reel/m/) 45 likes", panel.blocks[1][0])
+        self.assertIn("Clip number 0", panel.blocks[1][0])  # the newest five stay, older ones drop
+        self.assertNotIn("Clip number 5", panel.blocks[1][0])
 
 
 if __name__ == "__main__":

@@ -7,7 +7,6 @@ here is made up.
 from __future__ import annotations
 
 import importlib.util
-import json
 import os
 import sys
 from collections.abc import Callable
@@ -95,18 +94,6 @@ X_ME = {
         "public_metrics": {"followers_count": 987654321, "post_count": 4242},
     }
 }
-X_POSTS = {
-    "data": [
-        {
-            "id": "1999000000000000001",
-            "text": "Sentinel post text",
-            "created_at": "2026-11-30T10:00:00.000Z",
-            "public_metrics": {"impression_count": 987654321, "like_count": 4242},
-            "edit_history_tweet_ids": ["1999000000000000001"],
-        }
-    ],
-    "meta": {"result_count": 1, "newest_id": "1999000000000000001"},
-}
 
 
 class TrackingEnv(sa.Env):
@@ -129,7 +116,6 @@ def x_routes(**overrides: Route) -> dict[tuple[str, str], Route]:
     return {
         ("POST", "/2/oauth2/token"): overrides.get("token", reply(200, X_TOKENS)),
         ("GET", "/2/users/me"): overrides.get("me", reply(200, X_ME)),
-        ("GET", f"/2/users/{X_USER_ID}/tweets"): overrides.get("posts", reply(200, X_POSTS)),
     }
 
 
@@ -225,26 +211,19 @@ def test_x_sign_in_prints_refresh_token_once_then_probes(capsys: pytest.CaptureF
     assert out.count(X_REFRESH) == 1
     assert out.index(X_REFRESH) < out.index(sa.PASTE_MARKER) < out.index("X GET /2/users/me")
     assert "HELPER_X_REFRESH_TOKEN=<token>" in out
+    assert "one call, /2/users/me" in out and "about $0.01" in out
     assert "data.public_metrics.followers_count: int" in out
-    assert "data[].public_metrics.like_count: int" in out
-    assert "post.fields: HTTP 200, created_at and public_metrics came back" in out
-    assert "tweet.fields: HTTP 200, created_at and public_metrics came back" in out
     for leaked in (X_ACCESS, X_CLIENT_SECRET, X_VERIFIER, X_CODE):
         assert leaked not in out
     pasted_back = out[out.index(sa.PASTE_MARKER) :]
-    for leaked in (X_REFRESH, X_CLIENT_ID, X_USER_ID, "1999000000000000001", "987654321", "4242", "Sentinel"):
+    for leaked in (X_REFRESH, X_CLIENT_ID, X_USER_ID, "987654321", "4242", "Sentinel"):
         assert leaked not in pasted_back
     assert "sentinelhandle" not in pasted_back and "example.test" not in pasted_back
 
-    token_request, me, posts_new, posts_old = recorder.requests
-    for request in (me, posts_new, posts_old):
-        assert request.headers["authorization"] == f"Bearer {X_ACCESS}"
-    assert me.url.params["user.fields"] == "public_metrics"
-    assert posts_new.url.params["max_results"] == "5"
-    assert posts_new.url.params["post.fields"] == "created_at,public_metrics"
-    assert "tweet.fields" not in posts_new.url.params
-    assert posts_old.url.params["tweet.fields"] == "created_at,public_metrics"
-    assert "post.fields" not in posts_old.url.params
+    token_request, me = recorder.requests  # one paid call: no posts are read
+    assert me.method == "GET" and me.url.path == "/2/users/me"
+    assert me.headers["authorization"] == f"Bearer {X_ACCESS}"
+    assert dict(me.url.params) == {"user.fields": "public_metrics"}
 
     # The bot's refresh token is never read or refreshed: X refresh tokens are single-use.
     assert "HELPER_X_REFRESH_TOKEN" not in env.names
@@ -280,30 +259,6 @@ def test_x_questions_come_before_the_address() -> None:
     assert "client_id" in form_of(recorder.requests[0])  # an empty answer means a public client
 
 
-def test_x_old_fields_name_refused_is_reported(capsys: pytest.CaptureFixture[str]) -> None:
-    def posts(request: httpx.Request) -> httpx.Response:
-        if "tweet.fields" in request.url.params:
-            return httpx.Response(
-                400,
-                json={
-                    "errors": [{"message": "The query parameters [tweet.fields] is not one of [id,max_results]"}],
-                    "title": "Invalid Request",
-                    "detail": "One or more parameters to your request was invalid.",
-                    "type": "https://api.x.com/2/problems/invalid-request",
-                },
-            )
-        return httpx.Response(200, json=X_POSTS)
-
-    recorder = Recorder(x_routes(posts=posts))
-    with recorder.client() as client:
-        assert sa.probe_x(make_env({}), client, X_ACCESS) == 0
-
-    out = capsys.readouterr().out
-    assert "post.fields: HTTP 200, created_at and public_metrics came back" in out
-    assert "tweet.fields: HTTP 400, refused" in out
-    assert "title: Invalid Request" in out and "type: invalid-request" in out
-
-
 def test_x_refusal_prints_title_and_detail(capsys: pytest.CaptureFixture[str]) -> None:
     forbidden = reply(
         403,
@@ -320,7 +275,7 @@ def test_x_refusal_prints_title_and_detail(capsys: pytest.CaptureFixture[str]) -
     with recorder.client() as client:
         assert sa.probe_x(make_env({}), client, X_ACCESS) == 1
 
-    assert len(recorder.requests) == 1  # no posts calls after a refusal
+    assert len(recorder.requests) == 1
     out = capsys.readouterr().out
     assert "HTTP 403" in out
     assert "title: Client Forbidden" in out
@@ -400,7 +355,7 @@ def test_authorize_url() -> None:
     assert f"{parts.scheme}://{parts.netloc}{parts.path}" == "https://www.tiktok.com/v2/auth/authorize/"
     assert parse_qs(parts.query, strict_parsing=True) == {
         "client_key": [CLIENT_KEY],
-        "scope": ["user.info.basic,user.info.stats,video.list"],
+        "scope": ["user.info.basic,user.info.profile,user.info.stats"],
         "response_type": ["code"],
         "redirect_uri": [REDIRECT],
         "state": [STATE],
@@ -409,7 +364,7 @@ def test_authorize_url() -> None:
 
 
 def test_redirect_parsing_returns_decoded_code() -> None:
-    pasted = f"  {REDIRECT}?code=abc%2A%214560&scopes=user.info.basic%2Cvideo.list&state={STATE}\n"
+    pasted = f"  {REDIRECT}?code=abc%2A%214560&scopes=user.info.basic%2Cuser.info.profile&state={STATE}\n"
     assert sa.parse_redirect(pasted, STATE) == "abc*!4560"
 
 
@@ -433,7 +388,7 @@ TOKENS = {
     "open_id": "fake-open-id-0777",
     "refresh_expires_in": 15552000,
     "refresh_token": REFRESH,
-    "scope": "user.info.basic,user.info.stats,video.list",
+    "scope": "user.info.basic,user.info.profile,user.info.stats",
     "token_type": "Bearer",
 }
 
@@ -482,27 +437,6 @@ def tiktok_routes(user_info: Route) -> dict[tuple[str, str], Route]:
     return {
         ("POST", "/v2/oauth/token/"): reply(200, TOKENS),
         ("GET", "/v2/user/info/"): user_info,
-        ("POST", "/v2/video/list/"): reply(
-            200,
-            {
-                "data": {
-                    "videos": [
-                        {
-                            "id": "7400000000000000001",
-                            "title": "Sentinel clip",
-                            "video_description": "Sentinel description",
-                            "create_time": 1764500000,
-                            "share_url": "https://example.test/v/1",
-                            "view_count": 987654321,
-                            "cover_image_url": "https://example.test/c/1.jpg",
-                        }
-                    ],
-                    "cursor": 1764500000000,
-                    "has_more": False,
-                },
-                "error": {"code": "ok", "message": "", "log_id": "LOGSENTINEL"},
-            },
-        ),
     }
 
 
@@ -520,10 +454,11 @@ def test_tiktok_sign_in_prints_refresh_token_once_then_shapes(capsys: pytest.Cap
         {
             "data": {
                 "user": {
+                    "username": "sentinelhandle",
+                    "profile_deep_link": "https://example.test/@sentinelhandle",
                     "follower_count": 987654321,
                     "likes_count": 13579246,
                     "video_count": 4242,
-                    "display_name": "Sentinel Display",
                 }
             },
             "error": {"code": "ok", "message": "", "log_id": "LOGSENTINEL"},
@@ -543,19 +478,18 @@ def test_tiktok_sign_in_prints_refresh_token_once_then_shapes(capsys: pytest.Cap
     assert "2027-05-31 12:00 UTC" in out  # 180 days after FIXED_NOW
     assert "180 days from this first sign-in" in out  # refreshing does not extend it
     assert "HELPER_TIKTOK_REFRESH_TOKEN" in out
+    assert "data.user.username: str" in out
+    assert "data.user.profile_deep_link: str" in out
     assert "data.user.follower_count: int" in out
-    assert "data.videos: list[1]" in out
-    for leaked in (ACCESS, "987654321", "13579246", "4242", "Sentinel", "LOGSENTINEL", "7400000000000000001", "1764500000"):
+    for leaked in (ACCESS, "987654321", "13579246", "4242", "sentinelhandle", "LOGSENTINEL"):
         assert leaked not in out
+    # The authorize address above the marker holds the redirect; the profile link must not show below it.
+    assert "example.test" not in out[out.index(sa.PASTE_MARKER) :]
 
-    _, info_request, list_request = recorder.requests
+    _, info_request = recorder.requests  # profile numbers only: no video list call
+    assert info_request.method == "GET"
     assert info_request.headers["Authorization"] == f"Bearer {ACCESS}"
-    assert info_request.url.params["fields"] == "follower_count,likes_count,video_count,display_name"
-    assert list_request.headers["Authorization"] == f"Bearer {ACCESS}"
-    assert list_request.url.params["fields"] == (
-        "id,title,video_description,create_time,share_url,view_count,cover_image_url"
-    )
-    assert json.loads(list_request.content) == {"max_count": 10}
+    assert info_request.url.params["fields"] == "username,profile_deep_link,follower_count,likes_count,video_count"
 
 
 def test_tiktok_probe_failure_keeps_the_refresh_token(capsys: pytest.CaptureFixture[str]) -> None:
@@ -721,126 +655,54 @@ IG_PROFILE = {
 }
 
 
-def test_instagram_insights_refusal_prints_status_and_message(capsys: pytest.CaptureFixture[str]) -> None:
-    recorder = Recorder(
-        {
-            ("GET", "/v27.0/me"): reply(200, IG_PROFILE),
-            ("GET", "/v27.0/me/media"): reply(
-                200,
-                {
-                    "data": [
-                        {
-                            "id": "18000000000000001",
-                            "caption": "Sentinel caption",
-                            "media_product_type": "FEED",
-                            "media_type": "IMAGE",
-                            "timestamp": "2026-11-30T10:00:00+0000",
-                        },
-                        {
-                            "id": "18000000000000002",
-                            "caption": "Sentinel reel",
-                            "media_product_type": "REELS",
-                            "media_type": "VIDEO",
-                            "permalink": "https://example.test/reel/1",
-                            "thumbnail_url": "https://example.test/t/1.jpg",
-                            "timestamp": "2026-11-29T10:00:00+0000",
-                            "like_count": 4242,
-                        },
-                    ],
-                    "paging": {"cursors": {"before": "CURSORSENTINEL1", "after": "CURSORSENTINEL2"}},
-                },
-            ),
-            ("GET", "/v27.0/18000000000000002/insights"): reply(
-                400,
-                {
-                    "error": {
-                        "message": "(#10) Application does not have permission for this action",
-                        "type": "OAuthException",
-                        "code": 10,
-                        "fbtrace_id": "TRACESENTINEL",
-                    }
-                },
-            ),
-        }
-    )
+def test_instagram_probe_reads_only_the_profile(capsys: pytest.CaptureFixture[str]) -> None:
+    recorder = Recorder({("GET", "/v27.0/me"): reply(200, IG_PROFILE)})
     with recorder.client() as client:
-        assert sa.probe_instagram(make_env(IG_ENV), client) == 1
+        assert sa.probe_instagram(make_env(IG_ENV), client) == 0
 
-    paths = [request.url.path for request in recorder.requests]
-    assert paths == ["/v27.0/me", "/v27.0/me/media", "/v27.0/18000000000000002/insights"]
-    assert not any("refresh" in path for path in paths)
-    assert recorder.requests[2].url.params["metric"] == "views"
-    assert recorder.requests[1].url.params["limit"] == "5"
-    for request in recorder.requests:  # the header worked, so the token never goes in a URL
-        assert request.headers["authorization"] == f"Bearer {IG_ENV['HELPER_INSTAGRAM_TOKEN']}"
-        assert "access_token" not in request.url.params
+    (me,) = recorder.requests  # profile numbers only: no media or insights calls
+    assert me.url.path == "/v27.0/me"
+    assert dict(me.url.params) == {"fields": "user_id,username,account_type,followers_count,media_count"}
+    assert me.headers["authorization"] == f"Bearer {IG_ENV['HELPER_INSTAGRAM_TOKEN']}"
 
     out = capsys.readouterr().out
     assert "Token transport: the Authorization: Bearer header works for GET." in out
-    assert "HTTP 400" in out
-    assert "(#10) Application does not have permission for this action" in out
-    assert "type: OAuthException" in out
-    assert "media_product_type REELS" in out
-    assert "data[].thumbnail_url: str (in 1 of 2)" in out
+    assert "followers_count: int" in out and "media_count: int" in out
     for leaked in (
         IG_ENV["HELPER_INSTAGRAM_TOKEN"],
-        "18000000000000002",
         "17841400000000001",
+        "26000000000000001",
         "sentinelhandle",
-        "Sentinel",
         "987654321",
         "4242",
-        "TRACESENTINEL",
-        "CURSORSENTINEL",
         "MEDIA_CREATOR",
     ):
         assert leaked not in out
 
 
-def test_instagram_media_fallback_without_facebook_login_fields(capsys: pytest.CaptureFixture[str]) -> None:
-    def media(request: httpx.Request) -> httpx.Response:
-        if "caption" in request.url.params["fields"]:
-            return httpx.Response(
-                400,
-                json={
-                    "error": {
-                        "message": "Tried accessing nonexisting field (caption) on node type (Media)",
-                        "type": "OAuthException",
-                        "code": 100,
-                    }
-                },
-            )
-        return httpx.Response(
-            200,
-            json={
-                "data": [
-                    {"id": "18000000000000003", "media_type": "VIDEO", "timestamp": "2026-11-28T10:00:00+0000"},
-                    {"id": "18000000000000004", "media_type": "IMAGE", "timestamp": "2026-11-30T10:00:00+0000"},
-                ]
-            },
-        )
-
-    recorder = Recorder(
+def test_instagram_profile_refusal_prints_status_and_message(capsys: pytest.CaptureFixture[str]) -> None:
+    refused = reply(
+        400,
         {
-            ("GET", "/v27.0/me"): reply(200, IG_PROFILE),
-            ("GET", "/v27.0/me/media"): media,
-            ("GET", "/v27.0/18000000000000003/insights"): reply(
-                200,
-                {"data": [{"name": "views", "period": "lifetime", "values": [{"value": 987654321}], "id": "18000000000000003/x"}]},
-            ),
-        }
+            "error": {
+                "message": "(#10) Application does not have permission for this action",
+                "type": "OAuthException",
+                "code": 10,
+                "fbtrace_id": "TRACESENTINEL",
+            }
+        },
     )
+    recorder = Recorder({("GET", "/v27.0/me"): refused})
     with recorder.client() as client:
-        assert sa.probe_instagram(make_env(IG_ENV), client) == 0
+        assert sa.probe_instagram(make_env(IG_ENV), client) == 1
 
-    first_media, second_media = recorder.requests[1], recorder.requests[2]
-    assert "caption" in first_media.url.params["fields"]
-    assert second_media.url.params["fields"] == "id,media_type,permalink,thumbnail_url,timestamp,like_count"
+    assert [request.url.path for request in recorder.requests] == ["/v27.0/me", "/v27.0/me"]
     out = capsys.readouterr().out
-    assert "fallback fields" in out
-    assert "media_type VIDEO (media_product_type was not returned)" in out
-    assert "data[].values[].value: int" in out
-    for leaked in ("18000000000000003", "987654321", IG_ENV["HELPER_INSTAGRAM_TOKEN"]):
+    assert "HTTP 400" in out
+    assert "(#10) Application does not have permission for this action" in out
+    assert "type: OAuthException" in out
+    assert "Token transport: undetermined" in out
+    for leaked in (IG_ENV["HELPER_INSTAGRAM_TOKEN"], "TRACESENTINEL"):
         assert leaked not in out
 
 
@@ -857,14 +719,13 @@ def test_instagram_falls_back_to_the_query_token_when_the_header_is_refused(
             )
         return httpx.Response(200, json=IG_PROFILE)
 
-    recorder = Recorder({("GET", "/v27.0/me"): me, ("GET", "/v27.0/me/media"): reply(200, {"data": []})})
+    recorder = Recorder({("GET", "/v27.0/me"): me})
     with recorder.client() as client:
         assert sa.probe_instagram(make_env(IG_ENV), client) == 0
 
-    header_me, query_me, media = recorder.requests
+    header_me, query_me = recorder.requests
     assert header_me.headers["authorization"] == f"Bearer {token}" and "access_token" not in header_me.url.params
-    for request in (query_me, media):  # the transport that worked is reused
-        assert request.url.params["access_token"] == token and "authorization" not in request.headers
+    assert query_me.url.params["access_token"] == token and "authorization" not in query_me.headers
     out = capsys.readouterr().out
     assert "only the access_token query parameter works" in out
     assert token not in out

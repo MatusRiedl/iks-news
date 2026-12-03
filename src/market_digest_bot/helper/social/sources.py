@@ -36,7 +36,7 @@ class SourceError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class Item:
-    """One video or post. `caption` is the full text used to match the same clip across platforms."""
+    """One video. Only YouTube gives videos; the other platforms carry the same clips."""
 
     platform: str
     id: str
@@ -44,19 +44,16 @@ class Item:
     url: str
     published: float
     views: int | None = None
-    caption: str = ""
     thumbnail: str | None = None
-    likes: int | None = None  # shown when a platform gives no views
 
 
 @dataclass(frozen=True, slots=True)
 class Snapshot:
-    """What one fetch saw. `counts` is None when this fetch could not get them (the panel keeps the last ones);
-    `items` is None when the source skipped its post list this time (X reads them hourly, they cost money)."""
+    """What one fetch saw. `counts` is None when this fetch could not get them (the panel keeps the last ones)."""
 
     platform: str
     counts: tuple[tuple[str, int], ...] | None
-    items: tuple[Item, ...] | None
+    items: tuple[Item, ...] = ()
     profile_url: str | None = None
 
 
@@ -189,8 +186,7 @@ class YouTubeSource:
                     platform=self.platform, id=str(video["id"]), title=title,
                     url=f"https://www.youtube.com/watch?v={video['id']}",
                     published=_iso_time(snippet.get("publishedAt")),
-                    views=_count((video.get("statistics") or {}).get("viewCount")),
-                    caption=title, thumbnail=thumb,
+                    views=_count((video.get("statistics") or {}).get("viewCount")), thumbnail=thumb,
                 ))
         items.sort(key=lambda item: item.published, reverse=True)
         known = tuple((name, value) for name, value in counts if value is not None)
@@ -242,7 +238,7 @@ def parse_youtube_feed(xml_bytes: bytes) -> tuple[Item, ...]:
             platform="youtube", id=video_id, title=title,
             url=link.get("href") or f"https://www.youtube.com/watch?v={video_id}",
             published=published, views=_count(stats.get("views")) if stats is not None else None,
-            caption=title, thumbnail=thumb.get("url") if thumb is not None else None,
+            thumbnail=thumb.get("url") if thumb is not None else None,
         ))
     items.sort(key=lambda item: item.published, reverse=True)
     return tuple(items[:RECENT_ITEMS])

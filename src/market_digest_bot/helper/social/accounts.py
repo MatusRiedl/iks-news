@@ -1,12 +1,13 @@
-"""The sources that need the owner's sign-in: TikTok, Instagram and X.
+"""The sources that need the owner's sign-in: TikTok, Instagram and X. Each gives profile numbers and a
+profile link only; the card's videos come from YouTube, and these platforms carry the same clips.
 
 Built from the platforms' own API docs (`docs/notes/social-auth.md` in the private notes). Each parses
-defensively: a missing field drops that number or item instead of failing the whole row.
+defensively: a missing field drops that number instead of failing the whole row.
 
 - TikTok (Display API): a 2-hour access token from a refresh token that is replaced on every refresh.
 - Instagram (API with Instagram Login): one 60-day token that the bot renews every week.
-- X (API v2, OAuth 2.0): like TikTok. Reads cost money, so posts are read hourly and the follower count daily,
-  and the times are kept on disk so a restart does not read again.
+- X (API v2, OAuth 2.0): like TikTok. A profile read costs money, so it runs once a day and its result is
+  kept on disk, so a restart does not read again.
 """
 from __future__ import annotations
 
@@ -21,7 +22,7 @@ from typing import Any
 import httpx
 
 from ...storage import atomic_write_json
-from .sources import RECENT_ITEMS, Item, Snapshot, SourceError, _count, _iso_time, describe
+from .sources import Snapshot, SourceError, _count, describe
 from .tokens import TokenStore, expiry_notice
 
 LOGGER = logging.getLogger(__name__)
@@ -37,17 +38,13 @@ INSTAGRAM_LIFE_SECONDS = 60 * 86400
 INSTAGRAM_FIRST_REFRESH_SECONDS = 86400  # Instagram renews only tokens at least a day old
 INSTAGRAM_REFRESH_EVERY_SECONDS = 7 * 86400
 REFRESH_RETRY_SECONDS = 6 * 3600
-INSIGHTS_PAUSE_SECONDS = 86400  # after a refused views request, don't ask again for a day
-X_POSTS_EVERY_SECONDS = 3600
 X_LOOKUP_EVERY_SECONDS = 86400
 _CADENCE_SLACK_SECONDS = 60
 # OAuth errors that mean the stored sign-in (or the app's credentials) will not work again. Anything else,
 # such as server_error or temporarily_unavailable, is tried again next poll.
 REFUSAL_CODES = frozenset({"invalid_grant", "invalid_client", "unauthorized_client"})
 
-_URL = re.compile(r"https?://\S+")
 _CODE = re.compile(r"[A-Za-z0-9_.]{1,60}")
-_TIKTOK_PROFILE = re.compile(r"^https://(?:www\.)?tiktok\.com/@([A-Za-z0-9_.]+)/")
 _HANDLE = re.compile(r"[A-Za-z0-9_.]{1,40}")
 
 
@@ -72,15 +69,6 @@ def _code(value: Any) -> str | None:
 
 def _https(value: Any) -> str | None:
     return value if isinstance(value, str) and value.startswith("https://") else None
-
-
-def first_line(text: str) -> str:
-    """The first line of a caption that has words in it, without links."""
-    for line in text.splitlines():
-        cleaned = " ".join(_URL.sub(" ", line).split())
-        if cleaned:
-            return cleaned
-    return ""
 
 
 # --- Refresh tokens (TikTok, X) ---------------------------------------------------------
@@ -154,7 +142,8 @@ class RotatingSignIn:
 
 class TikTokSource:
     platform = "tiktok"
-    VIDEO_FIELDS = "id,title,video_description,create_time,share_url,view_count,cover_image_url"
+    # username and profile_deep_link need the user.info.profile scope, the counts user.info.stats.
+    USER_FIELDS = "username,profile_deep_link,follower_count,likes_count,video_count"
 
     def __init__(
         self,
@@ -204,11 +193,8 @@ class TikTokSource:
     async def fetch(self) -> Snapshot:
         token = await self.auth.access_token()
         self.notice = expiry_notice(self.auth.expires_at, self._clock())
-        user_data = await self._call("GET", "/user/info/", token,
-                                     params={"fields": "display_name,follower_count,likes_count,video_count"})
-        video_data = await self._call("POST", "/video/list/", token, params={"fields": self.VIDEO_FIELDS},
-                                      json={"max_count": RECENT_ITEMS})
-        user = user_data.get("user") if isinstance(user_data.get("user"), dict) else {}
+        data = await self._call("GET", "/user/info/", token, params={"fields": self.USER_FIELDS})
+        user = data.get("user") if isinstance(data.get("user"), dict) else {}
         counts = tuple(
             (name, value) for name, value in (
                 ("followers", _count(user.get("follower_count"))),
@@ -216,29 +202,14 @@ class TikTokSource:
                 ("videos", _count(user.get("video_count"))),
             ) if value is not None
         )
-        items = parse_tiktok_videos(video_data.get("videos"))
-        profile = next((f"https://www.tiktok.com/@{m.group(1)}" for item in items
-                        if (m := _TIKTOK_PROFILE.match(item.url))), None)
-        return Snapshot(self.platform, counts, items, profile)
+        return Snapshot(self.platform, counts, profile_url=tiktok_profile(user))
 
 
-def parse_tiktok_videos(videos: Any) -> tuple[Item, ...]:
-    items = []
-    for video in videos if isinstance(videos, list) else []:
-        if not isinstance(video, dict):
-            continue
-        video_id, url, created = str(video.get("id") or ""), _https(video.get("share_url")), _count(video.get("create_time"))
-        if not video_id or url is None or created is None:
-            continue
-        description = str(video.get("video_description") or "")
-        title = " ".join(str(video.get("title") or "").split()) or first_line(description)
-        items.append(Item(
-            platform="tiktok", id=video_id, title=title, url=url, published=float(created),
-            views=_count(video.get("view_count")), caption=f"{title}\n{description}".strip(),
-            thumbnail=_https(video.get("cover_image_url")),
-        ))
-    items.sort(key=lambda item: item.published, reverse=True)
-    return tuple(items[:RECENT_ITEMS])
+def tiktok_profile(user: dict[str, Any]) -> str | None:
+    username = user.get("username")
+    if isinstance(username, str) and _HANDLE.fullmatch(username):
+        return f"https://www.tiktok.com/@{username}"
+    return _https(user.get("profile_deep_link"))
 
 
 # --- Instagram ------------------------------------------------------------------------
@@ -251,14 +222,10 @@ def _graph_code(body: dict[str, Any]) -> int | None:
 
 
 class InstagramSource:
-    """Profile counts, the newest Reels and their views. Instagram documents the token only as the
-    `access_token` query parameter; the httpx log masks it and errors are reduced to codes."""
+    """Profile counts. Instagram documents the token only as the `access_token` query parameter; the httpx
+    log masks it and errors are reduced to codes."""
 
     platform = "instagram"
-    MEDIA_FIELDS = "id,caption,media_type,media_product_type,permalink,timestamp,thumbnail_url,like_count"
-    # Instagram's reference marks caption and media_product_type for Facebook Login only; without them a
-    # Reel is a VIDEO and has no title to match across platforms.
-    BASIC_MEDIA_FIELDS = "id,media_type,permalink,timestamp,thumbnail_url,like_count"
 
     def __init__(
         self, http: httpx.AsyncClient, store: TokenStore, token: str, clock: Callable[[], float] = time.time
@@ -270,8 +237,6 @@ class InstagramSource:
         self.refused: str | None = None
         self.notice: str | None = None
         self._refresh_tried = 0.0
-        self._insights_off_until = 0.0
-        self._basic_fields = False
 
     def _record(self) -> Any:
         return self.store.get(self.platform, self.env_token, life_seconds=INSTAGRAM_LIFE_SECONDS)
@@ -330,10 +295,6 @@ class InstagramSource:
         status, me = await self._get("/me", {"fields": "user_id,username,followers_count,media_count"})
         if status >= 300:
             raise SourceError(self._reason(status, me))
-        media = await self._media()
-        reels = [m for m in media if _is_reel(m)][:RECENT_ITEMS]
-        views = await self._views([str(m.get("id")) for m in reels], now)
-        items = parse_instagram_reels(reels, views)
         counts = tuple(
             (name, value) for name, value in (
                 ("followers", _count(me.get("followers_count"))), ("posts", _count(me.get("media_count"))),
@@ -342,88 +303,16 @@ class InstagramSource:
         username = me.get("username")
         profile = f"https://www.instagram.com/{username}/" \
             if isinstance(username, str) and _HANDLE.fullmatch(username) else None
-        return Snapshot(self.platform, counts, items, profile)
-
-    async def _media(self) -> list[dict[str, Any]]:
-        fields = self.BASIC_MEDIA_FIELDS if self._basic_fields else self.MEDIA_FIELDS
-        status, body = await self._get("/me/media", {"fields": fields, "limit": "20"})
-        if status == 400 and not self._basic_fields:
-            self._basic_fields = True
-            LOGGER.warning("Instagram refused the caption fields (%s); Reels show without titles",
-                           self._reason(status, body))
-            status, body = await self._get("/me/media", {"fields": self.BASIC_MEDIA_FIELDS, "limit": "20"})
-        if status >= 300:
-            raise SourceError(self._reason(status, body))
-        data = body.get("data")
-        return [m for m in data if isinstance(m, dict)] if isinstance(data, list) else []
-
-    async def _views(self, media_ids: list[str], now: float) -> dict[str, int]:
-        """Views per Reel. Instagram marks the metric 'in development'; after a refusal the card shows likes."""
-        views: dict[str, int] = {}
-        if now < self._insights_off_until:
-            return views
-        for media_id in media_ids:
-            status, body = await self._get(f"/{media_id}/insights", {"metric": "views"})
-            value = _insight_value(body) if status < 300 else None
-            if value is None:
-                self._insights_off_until = now + INSIGHTS_PAUSE_SECONDS
-                LOGGER.warning("Instagram views unavailable (%s); showing likes until tomorrow",
-                               self._reason(status, body))
-                break
-            views[media_id] = value
-        return views
-
-
-def _is_reel(media: dict[str, Any]) -> bool:
-    product = media.get("media_product_type")
-    if product is not None:
-        return product == "REELS"
-    return media.get("media_type") == "VIDEO"
-
-
-def _insight_value(body: dict[str, Any]) -> int | None:
-    data = body.get("data")
-    if not isinstance(data, list) or not data or not isinstance(data[0], dict):
-        return None
-    metric = data[0]
-    values = metric.get("values")
-    if isinstance(values, list) and values and isinstance(values[0], dict):
-        return _count(values[0].get("value"))
-    total = metric.get("total_value")
-    return _count(total.get("value")) if isinstance(total, dict) else None
-
-
-def parse_instagram_reels(reels: list[dict[str, Any]], views: dict[str, int]) -> tuple[Item, ...]:
-    items = []
-    for media in reels:
-        media_id, url = str(media.get("id") or ""), _https(media.get("permalink"))
-        if not media_id or url is None:
-            continue
-        try:
-            published = _iso_time(media.get("timestamp"))
-        except (SourceError, ValueError):
-            continue
-        caption = str(media.get("caption") or "")
-        items.append(Item(
-            platform="instagram", id=media_id, title=first_line(caption) or "Instagram Reel", url=url,
-            published=published, views=views.get(media_id), caption=caption,
-            thumbnail=_https(media.get("thumbnail_url")), likes=_count(media.get("like_count")),
-        ))
-    items.sort(key=lambda item: item.published, reverse=True)
-    return tuple(items)
-
+        return Snapshot(self.platform, counts, profile_url=profile)
 
 # --- X ----------------------------------------------------------------------------------
 
 
 class XSource:
-    """Followers and the newest posts. A post never starts an entry on the card; it joins a clip it matches.
-    Costs (owned reads): about $0.001 per post read and $0.010 per profile lookup, X dedupes per day."""
+    """Followers and posts from one profile read a day (about $0.01 each). Between reads the last numbers
+    are kept in `memo_path`, so a restart does not read (or pay) again."""
 
     platform = "x"
-    # X's guides say tweet.fields, its OpenAPI spec says post.fields. A wrong name may be refused (400) or
-    # ignored (posts without created_at), so the other name is tried in both cases and the one that works kept.
-    POST_FIELDS = ("tweet.fields", "post.fields")
 
     def __init__(
         self,
@@ -488,17 +377,11 @@ class XSource:
 
     async def fetch(self) -> Snapshot:
         now = self._clock()
-        lookup_due = not self.memo.get("user_id") or self._since("lookup_at", now) >= \
-            X_LOOKUP_EVERY_SECONDS - _CADENCE_SLACK_SECONDS
-        posts_due = self._since("posts_at", now) >= X_POSTS_EVERY_SECONDS - _CADENCE_SLACK_SECONDS
-        if not lookup_due and not posts_due:
-            return Snapshot(self.platform, self._counts(), None, self._profile())
-        token = await self.auth.access_token()
-        self.notice = expiry_notice(self.auth.expires_at, now)
-        if lookup_due:
+        if self._since("lookup_at", now) >= X_LOOKUP_EVERY_SECONDS - _CADENCE_SLACK_SECONDS:
+            token = await self.auth.access_token()
+            self.notice = expiry_notice(self.auth.expires_at, now)
             await self._lookup(token, now)
-        items = await self._posts(token, now) if posts_due else None
-        return Snapshot(self.platform, self._counts(), items, self._profile())
+        return Snapshot(self.platform, self._counts(), profile_url=self._profile())
 
     async def _get(self, path: str, token: str, params: dict[str, str]) -> tuple[int, dict[str, Any]]:
         try:
@@ -528,54 +411,9 @@ class XSource:
         if posts is None:
             posts = _count(metrics.get("tweet_count"))
         self.memo.update({
-            "user_id": str(user["id"]),
             "username": user.get("username") if isinstance(user.get("username"), str) else None,
             "counts": [[name, value] for name, value in (("followers", followers), ("posts", posts))
                        if value is not None],
             "lookup_at": now,
         })
         self._save_memo()
-
-    async def _posts(self, token: str, now: float) -> tuple[Item, ...]:
-        names = list(self.POST_FIELDS)
-        if self.memo.get("fields_param") in names:
-            names.remove(self.memo["fields_param"])
-            names.insert(0, self.memo["fields_param"])
-        status, body = 0, {}
-        for attempt, name in enumerate(names):
-            params = {"max_results": str(RECENT_ITEMS), name: "created_at,public_metrics"}
-            status, body = await self._get(f"/users/{self.memo['user_id']}/tweets", token, params)
-            if attempt or not (status == 400 or (status < 300 and _fields_ignored(body))):
-                break
-        if status >= 300:
-            raise SourceError(self._reason(status, body))
-        self.memo.update({"fields_param": name, "posts_at": now})
-        self._save_memo()
-        return parse_x_posts(body.get("data"), self.memo.get("username"))
-
-
-def _fields_ignored(body: dict[str, Any]) -> bool:
-    posts = body.get("data")
-    return isinstance(posts, list) and bool(posts) and         not any(isinstance(p, dict) and p.get("created_at") for p in posts)
-
-
-def parse_x_posts(posts: Any, username: Any) -> tuple[Item, ...]:
-    handle = username if isinstance(username, str) and _HANDLE.fullmatch(username) else "i"
-    items = []
-    for post in posts if isinstance(posts, list) else []:
-        if not isinstance(post, dict):
-            continue
-        post_id, text = str(post.get("id") or ""), str(post.get("text") or "")
-        if not post_id.isdigit():
-            continue
-        try:
-            published = _iso_time(post.get("created_at"))
-        except (SourceError, ValueError):
-            continue
-        metrics = post.get("public_metrics") if isinstance(post.get("public_metrics"), dict) else {}
-        items.append(Item(
-            platform="x", id=post_id, title=first_line(text), url=f"https://x.com/{handle}/status/{post_id}",
-            published=published, views=_count(metrics.get("impression_count")), caption=text,
-        ))
-    items.sort(key=lambda item: item.published, reverse=True)
-    return tuple(items[:RECENT_ITEMS])

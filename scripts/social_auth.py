@@ -4,13 +4,17 @@
 Runs on the bot owner's own PC, never on the server. Stdlib plus httpx and python-dotenv.
 
 Usage:
-    python scripts/social_auth.py tiktok             sign in to TikTok once, print the refresh token, probe
+    python scripts/social_auth.py tiktok             sign in to TikTok once, print the refresh token, then
+                                                     probe /v2/user/info/ (profile numbers and link fields)
     python scripts/social_auth.py x                  sign in to X once, print the refresh token, then probe
-                                                     (the probe is paid; it asks first)
+                                                     /2/users/me (one paid user read; it asks first)
     python scripts/social_auth.py x --yes            the same without the cost question
     python scripts/social_auth.py probe youtube      shape of channels, playlistItems and videos
-    python scripts/social_auth.py probe instagram    shape of /me, /me/media and Reels views insights
+    python scripts/social_auth.py probe instagram    shape of /me (profile numbers) and which token transport
+                                                     GET accepts
     python scripts/social_auth.py --env PATH ...     read the values from PATH (default ./.env.helper)
+
+Only YouTube is probed for videos: TikTok, Instagram and X give the card profile numbers and a link only.
 
 Values read, by name:
     tiktok      HELPER_TIKTOK_CLIENT_KEY, HELPER_TIKTOK_CLIENT_SECRET, HELPER_TIKTOK_REDIRECT_URI
@@ -54,19 +58,15 @@ TIMEOUT_SECONDS = 20.0
 TIKTOK_AUTHORIZE_URL = "https://www.tiktok.com/v2/auth/authorize/"
 TIKTOK_TOKEN_URL = "https://open.tiktokapis.com/v2/oauth/token/"
 TIKTOK_USER_INFO_URL = "https://open.tiktokapis.com/v2/user/info/"
-TIKTOK_VIDEO_LIST_URL = "https://open.tiktokapis.com/v2/video/list/"
-TIKTOK_SCOPES = ("user.info.basic", "user.info.stats", "video.list")
-TIKTOK_USER_FIELDS = "follower_count,likes_count,video_count,display_name"
-TIKTOK_VIDEO_FIELDS = "id,title,video_description,create_time,share_url,view_count,cover_image_url"
+TIKTOK_SCOPES = ("user.info.basic", "user.info.profile", "user.info.stats")
+# The bot links the profile from username, with profile_deep_link as the fallback.
+TIKTOK_USER_FIELDS = "username,profile_deep_link,follower_count,likes_count,video_count"
 
 YOUTUBE_API = "https://www.googleapis.com/youtube/v3"
 
 # Instagram API with Instagram Login; the docs' examples use this version.
 INSTAGRAM_API = "https://graph.instagram.com/v27.0"
 INSTAGRAM_PROFILE_FIELDS = "user_id,username,account_type,followers_count,media_count"
-INSTAGRAM_MEDIA_FIELDS = "id,caption,media_product_type,media_type,permalink,thumbnail_url,timestamp,like_count"
-# caption and media_product_type are documented as "Facebook Login only"; this is the retry without them.
-INSTAGRAM_MEDIA_FIELDS_FALLBACK = "id,media_type,permalink,thumbnail_url,timestamp,like_count"
 
 PASTE_MARKER = "---------- Safe to paste back: copy only what is below this line ----------"
 
@@ -74,12 +74,8 @@ X_AUTHORIZE_URL = "https://x.com/i/oauth2/authorize"
 X_TOKEN_URL = "https://api.x.com/2/oauth2/token"
 X_API = "https://api.x.com/2"
 X_SCOPES = ("tweet.read", "users.read", "offline.access")
-X_POST_FIELDS = "created_at,public_metrics"
-X_PROBE_CALLS = "three calls: /2/users/me, then the newest 5 posts once with post.fields and once with tweet.fields"
-X_COST_NOTE = (
-    "about $0.015 in X API credits (1 user read, 5 own posts, the repeat deduplicated); "
-    "at most about $0.06 if own-post pricing and same-day deduplication both fail to apply"
-)
+X_PROBE_CALLS = "one call, /2/users/me with public_metrics"
+X_COST_NOTE = "about $0.01 in X API credits (1 user read)"
 
 
 class SignInError(Exception):
@@ -441,14 +437,10 @@ def run_tiktok(
     try:
         response = client.get(TIKTOK_USER_INFO_URL, params={"fields": TIKTOK_USER_FIELDS}, headers=headers)
         _, user_ok = report("TikTok GET /v2/user/info/", response, env.secrets)
-        response = client.post(
-            TIKTOK_VIDEO_LIST_URL, params={"fields": TIKTOK_VIDEO_FIELDS}, json={"max_count": 10}, headers=headers
-        )
-        _, videos_ok = report("TikTok POST /v2/video/list/", response, env.secrets)
     except httpx.HTTPError as exc:
         print(f"\nA probe call failed ({type(exc).__name__}). The refresh token above is still the one to keep.")
         return 1
-    return 0 if user_ok and videos_ok else 1
+    return 0 if user_ok else 1
 
 
 # ---------------------------------------------------------------------------
@@ -496,30 +488,14 @@ def probe_youtube(env: Env, client: httpx.Client) -> int:
 # Instagram (API with Instagram Login)
 
 
-def newest_reel(items: list[dict[str, Any]]) -> tuple[str, str] | None:
-    """(media id, how it was picked) for the newest Reel, or the newest video if the product type is missing."""
-    ordered = sorted(items, key=lambda m: str(m.get("timestamp") or ""), reverse=True)
-    if any("media_product_type" in m for m in ordered):
-        candidates = [m for m in ordered if m.get("media_product_type") == "REELS"]
-        how = "media_product_type REELS"
-    else:
-        candidates = [m for m in ordered if m.get("media_type") == "VIDEO"]
-        how = "media_type VIDEO (media_product_type was not returned)"
-    for item in candidates:
-        media_id = item.get("id")
-        if isinstance(media_id, str) and media_id:
-            return media_id, how
-    return None
-
-
 def probe_instagram(env: Env, client: httpx.Client) -> int:
+    """Shape of /me (the profile numbers), and which way of sending the token GET accepts."""
     token = env.need("HELPER_INSTAGRAM_TOKEN")
     # The header keeps the token out of request URLs. The docs show it on graph.instagram.com only for POST
     # calls, and access_token in the query for GET calls, so /me settles which one GET accepts.
-    headers: dict[str, str] = {"Authorization": f"Bearer {token}"}
-    auth: dict[str, str] = {}
-
-    response = client.get(f"{INSTAGRAM_API}/me", params={"fields": INSTAGRAM_PROFILE_FIELDS}, headers=headers)
+    response = client.get(
+        f"{INSTAGRAM_API}/me", params={"fields": INSTAGRAM_PROFILE_FIELDS}, headers={"Authorization": f"Bearer {token}"}
+    )
     _, profile_ok = report("Instagram GET /me (token in the Authorization header)", response, env.secrets)
     if profile_ok:
         transport = "the Authorization: Bearer header works for GET"
@@ -530,40 +506,11 @@ def probe_instagram(env: Env, client: httpx.Client) -> int:
         )
         _, profile_ok = report("Instagram GET /me (token in the query)", response, env.secrets)
         if profile_ok:
-            headers, auth = {}, {"access_token": token}
             transport = "the Bearer header was refused; only the access_token query parameter works"
         else:
             transport = "undetermined: /me failed both ways; the errors above say whether the token or something else"
     print(f"  Token transport: {transport}.")
-
-    response = client.get(
-        f"{INSTAGRAM_API}/me/media", params={"fields": INSTAGRAM_MEDIA_FIELDS, "limit": 5, **auth}, headers=headers
-    )
-    media, media_ok = report("Instagram GET /me/media (limit 5)", response, env.secrets)
-    if not media_ok:
-        print("\nRetrying /me/media without caption and media_product_type (documented as Facebook Login only).")
-        response = client.get(
-            f"{INSTAGRAM_API}/me/media",
-            params={"fields": INSTAGRAM_MEDIA_FIELDS_FALLBACK, "limit": 5, **auth},
-            headers=headers,
-        )
-        media, media_ok = report("Instagram GET /me/media (fallback fields, limit 5)", response, env.secrets)
-
-    items = [m for m in _dig(media, "data") or [] if isinstance(m, dict)]
-    env.remember(*(m.get("id") for m in items))
-    picked = newest_reel(items)
-    if picked is None:
-        print("\nNo Reel among the newest items; the views insights call was not made.")
-        return 0 if profile_ok and media_ok else 1
-    media_id, how = picked
-    print(f"\nInsights target: the newest item with {how}.")
-    response = client.get(
-        f"{INSTAGRAM_API}/{media_id}/insights", params={"metric": "views", **auth}, headers=headers
-    )
-    _, insights_ok = report("Instagram GET /<media>/insights?metric=views", response, env.secrets)
-    if not insights_ok:
-        print("  The insights call was refused; the status and message above show which permission it needs.")
-    return 0 if profile_ok and media_ok and insights_ok else 1
+    return 0 if profile_ok else 1
 
 
 # ---------------------------------------------------------------------------
@@ -720,47 +667,16 @@ def _x_refusal_hint(status: int) -> None:
         print(f"  {hints[status]}")
 
 
-def _post_fields_verdict(body: Any) -> str:
-    posts = [post for post in _dig(body, "data") or [] if isinstance(post, dict)]
-    if not posts:
-        return "no posts in the answer, so the fields could not be checked"
-    wanted = X_POST_FIELDS.split(",")
-    if all(name in post for post in posts for name in wanted):
-        return "created_at and public_metrics came back"
-    return "created_at and public_metrics did not come back"
-
-
 def probe_x(env: Env, client: httpx.Client, access_token: str) -> int:
-    """Shapes of /2/users/me and the newest posts. Never refreshes: X refresh tokens are single-use."""
-    headers = {"Authorization": f"Bearer {access_token}"}
-    response = client.get(f"{X_API}/users/me", params={"user.fields": "public_metrics"}, headers=headers)
-    me, ok = report("X GET /2/users/me", response, env.secrets)
+    """Shape of /2/users/me with the profile numbers. Never refreshes: X refresh tokens are single-use."""
+    response = client.get(
+        f"{X_API}/users/me", params={"user.fields": "public_metrics"}, headers={"Authorization": f"Bearer {access_token}"}
+    )
+    _, ok = report("X GET /2/users/me", response, env.secrets)
     if not ok:
         _x_refusal_hint(response.status_code)
         return 1
-    user_id = _dig(me, "data", "id")
-    if not isinstance(user_id, str) or not user_id.isdigit():
-        print("\nNo user id in the answer; the posts calls were not made.")
-        return 1
-    env.remember(user_id)
-
-    # The endpoint's OpenAPI spec names the parameter post.fields; X's guides and changelog still write
-    # tweet.fields. Asking with each name, and checking the shape, shows which one the API honours.
-    verdicts = []
-    posts_ok = []
-    for name in ("post.fields", "tweet.fields"):
-        response = client.get(
-            f"{X_API}/users/{user_id}/tweets", params={"max_results": "5", name: X_POST_FIELDS}, headers=headers
-        )
-        body, ok = report(f"X GET /2/users/<id>/tweets ({name}, max_results 5)", response, env.secrets)
-        if not ok:
-            _x_refusal_hint(response.status_code)
-        posts_ok.append(ok)
-        verdicts.append(f"  {name}: HTTP {response.status_code}, {_post_fields_verdict(body) if ok else 'refused'}")
-    print("\nFields parameter name check:")
-    for line in verdicts:
-        print(line)
-    return 0 if any(posts_ok) else 1
+    return 0
 
 
 # ---------------------------------------------------------------------------
