@@ -128,6 +128,8 @@ class OvertimeClient:
             headers={"User-Agent": _USER_AGENT, "Accept": "application/json"},
             transport=transport,
         )
+        # The server's standings over every match since it opened, from the last history() call (None before).
+        self.standings: list[dict[str, Any]] | None = None
 
     async def board(self) -> dict[str, Any]:
         response = await self._client.get("/api/board")
@@ -152,6 +154,8 @@ class OvertimeClient:
         matches = response.json().get("matches")
         if not isinstance(matches, list):
             raise ValueError("history matches is not a list")
+        players = response.json().get("players")
+        self.standings = [p for p in players if isinstance(p, dict)] if isinstance(players, list) else None
         return [m for m in matches if isinstance(m, dict)]
 
     async def aclose(self) -> None:
@@ -349,6 +353,41 @@ def recent_results(matches: list[dict[str, Any]], limit: int = RESULTS_SHOWN) ->
     return sorted(rows, key=lambda row: row.finished, reverse=True)[:limit]
 
 
+@dataclass(frozen=True, slots=True)
+class ServerTotals:
+    players: int  # everyone with a finished game since the server opened
+    goals: int
+
+
+def server_totals(standings: list[dict[str, Any]] | None, matches: list[dict[str, Any]]) -> ServerTotals | None:
+    """Totals over every match, from the server's standings. A standings row credits each teammate of a team game
+    with the team's goals, so those extra copies are taken off again for the team games in `matches` (the newest
+    HISTORY_LIMIT; the first team game came well inside that window)."""
+    if standings is None:
+        return None
+    rows = [r for r in standings if isinstance(r.get("played"), int) and r["played"] > 0]
+    goals = sum(r["gf"] for r in rows if isinstance(r.get("gf"), int))
+    for match in matches:
+        result = match.get("result") or {}
+        if result.get("status") != "confirmed":
+            continue
+        side_of = {p.get("pid"): p.get("side", p.get("pid")) for p in match.get("players") or [] if isinstance(p, dict)}
+        sides: dict[Any, list[int]] = {}
+        for pid, score in (result.get("scores") or {}).items():
+            if isinstance(score, int):
+                sides.setdefault(side_of.get(pid, pid), []).append(score)
+        goals -= sum(sum(scores) - max(scores) for scores in sides.values())
+    return ServerTotals(len(rows), max(0, goals))
+
+
+def online_now(games: list[LiveGame] | None, lobbies: list[dict[str, Any]] | None) -> int | None:
+    """Players on the ice plus players waiting in open lobbies; None while either source is unknown."""
+    if games is None or lobbies is None:
+        return None
+    waiting = sum(row["players"] for row in lobbies if isinstance(row.get("players"), int))
+    return sum(len(side) for game in games for side in game.sides) + waiting
+
+
 def local_midnight(now: float, zone: ZoneInfo) -> float:
     """The start of today in `zone`, as a Unix time."""
     return datetime.fromtimestamp(now, zone).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
@@ -403,6 +442,21 @@ def render_header(
     word = "game" if today == (1, False) else "games"
     lines.append(f"📅 {count(today)} {word} played today · {count(week)} this week")
     return "\n".join(lines)
+
+
+def render_stats(online: int | None, totals: ServerTotals | None) -> str:
+    """Three rows; "–" for a number whose source isn't answering."""
+    def number(value: int | None) -> str:
+        return "**–**" if value is None else f"**{value:,}**"
+
+    players = totals.players if totals else None
+    goals = totals.goals if totals else None
+    return "\n".join([
+        "### 📊 Server stats",
+        f"👥 {number(online)} {'player' if online == 1 else 'players'} online now",
+        f"🧑‍🤝‍🧑 {number(players)} {'player' if players == 1 else 'players'} since the server opened",
+        f"🚨 {number(goals)} {'goal' if goals == 1 else 'goals'} scored",
+    ])
 
 
 def render_live(
@@ -620,6 +674,8 @@ class LiveStatusCog(commands.Cog):
         self._results: list[Result] = []
         self._today: tuple[int, bool] | None = None
         self._week: tuple[int, bool] | None = None
+        self._totals: ServerTotals | None = None
+        self._lobby_rows: list[dict[str, Any]] | None = None
         self._started: dict[int, int] = {}
         self._opened: dict[str, int] = {}
         self._bad_ticks = 0
@@ -723,6 +779,9 @@ class LiveStatusCog(commands.Cog):
                     interval=self.interval,
                 )
                 blocks.append((header,))
+                if self.state.status != STATE_DOWN:
+                    online = online_now(self._games, self._lobby_rows) if games_ok and lobbies_ok else None
+                    blocks.append((render_stats(online, self._totals if games_ok else None),))
             elif name == "live":
                 live = render_live(self._games, games_ok=games_ok, cap=cap, interval=self.interval)
                 waiting = render_lobbies(self._lobbies, lobbies_ok=lobbies_ok, cap=cap)
@@ -778,11 +837,13 @@ class LiveStatusCog(commands.Cog):
                 self._board = result
             elif name == "lobbies":
                 self._lobbies = open_lobbies(result, self._opened, now)
+                self._lobby_rows = result
             else:
                 self._games = live_games(result, self._started, now)
                 self._results = recent_results(result)
                 self._today = games_played(result, local_midnight(now, self.zone))
                 self._week = games_played(result, now - WEEK_SECONDS)
+                self._totals = server_totals(getattr(self.client, "standings", None), result)
 
         if not errors:
             self._bad_ticks = 0

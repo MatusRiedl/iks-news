@@ -23,6 +23,10 @@ from market_digest_bot.helper.config import (
     parse_status_timezone,
 )
 from market_digest_bot.helper.live_status import (
+    ServerTotals,
+    online_now,
+    render_stats,
+    server_totals,
     BOARD_SIZE,
     LAYOUT_VERSION,
     LIST_CAP,
@@ -125,6 +129,7 @@ class FakeClient:
         self.board_data: Any = _board()
         self.lobby_data: Any = [_lobby()]
         self.history_data: Any = [_match(), _finished()]
+        self.standings: Any = None
         self.closed = False
 
     async def board(self) -> dict[str, Any]:
@@ -428,12 +433,18 @@ class ClientTests(unittest.TestCase):
                 return httpx.Response(200, json=_board(2))
             if request.url.path == "/api/lobbies/all":
                 return httpx.Response(200, json={"lobbies": [_lobby()]})
-            return httpx.Response(200, json={"matches": [_match(1), _finished(2), "junk"], "me": None})
+            return httpx.Response(200, json={"matches": [_match(1), _finished(2), "junk"], "me": None,
+                                             "players": [{"pid": "a", "played": 1, "gf": 0}, "junk"]})
+
+        standings: list[Any] = []
 
         async def run() -> tuple[Any, Any, Any]:
             client = OvertimeClient("https://example.com", transport=httpx.MockTransport(handler))
+            self_standings = client.standings
             try:
-                return await client.board(), await client.lobbies(), await client.history()
+                result = await client.board(), await client.lobbies(), await client.history()
+                standings.extend([self_standings, client.standings])
+                return result
             finally:
                 await client.aclose()
 
@@ -441,6 +452,7 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(board["ranked"], 2)
         self.assertEqual(lobbies[0]["code"], "AB12C")
         self.assertEqual([m["id"] for m in history], [1, 2])
+        self.assertEqual(standings, [None, [{"pid": "a", "played": 1, "gf": 0}]])
         self.assertEqual(seen[2][:2], ("POST", "/api/history"))
         self.assertEqual(json.loads(seen[2][2]), {"limit": 200, "teams": True})
 
@@ -489,7 +501,8 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         container = _container(view)
         self.assertEqual(container.accent_colour, 0x23A55A)
         text = _text(view)
-        for part in ("## 🟢 Overtime is online", "📅 **1** game played today · **1** this week", "### 🏒 On the ice",
+        for part in ("## 🟢 Overtime is online", "📅 **1** game played today · **1** this week", "### 📊 Server stats",
+                     "### 🏒 On the ice",
                      "### 🚪 Open lobbies", "### ✅ Recent results", "### 🏆 Leaderboard", "### ⭐ This week"):
             self.assertIn(part, text)
         self.assertTrue(text.endswith(f"\n-# Updated <t:{int(NOW)}:R>"))
@@ -497,8 +510,8 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         buttons = [i for i in view.walk_children() if isinstance(i, discord.ui.Button)]
         self.assertEqual([(b.label, b.url) for b in buttons], [("Full leaderboard", "https://example.com/board")])
         separators = [i for i in view.walk_children() if isinstance(i, discord.ui.Separator)]
-        # A divider between the five sections; a blank gap between "On the ice" and "Open lobbies".
-        self.assertEqual([s.visible for s in separators], [True, False, True, True, True])
+        # A divider between the six sections; a blank gap between "On the ice" and "Open lobbies".
+        self.assertEqual([s.visible for s in separators], [True, True, False, True, True, True])
         self.assertTrue(all(s.spacing is discord.SeparatorSpacing.large for s in separators))
         self.assertEqual(self._saved()["message_id"], 1001)
         self.assertEqual(self._saved()["layout"], LAYOUT_VERSION)
@@ -618,18 +631,29 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         self.client.history_data = httpx.ReadTimeout("slow")
         self.clock.now += 60
         await cog.tick()
-        self.assertIn("Alpha", cog.render(checked_at=None).blocks[1][0])  # one miss keeps the last data
+        self.assertIn("Alpha", cog.render(checked_at=None).blocks[2][0])  # one miss keeps the last data
         self.clock.now += 60
         await cog.tick()
-        (header,), (live, waiting), *_ = cog.render(checked_at=None).blocks
+        (header,), (stats,), (live, waiting), *_ = cog.render(checked_at=None).blocks
         self.assertTrue(header.endswith("📅 **–** games played today · **–** this week"))
+        self.assertIn("**–** players online now", stats)
+        self.assertIn("**–** goals scored", stats)
         self.assertIn("Live games come back", live)
         self.assertNotIn("Alpha", live)
         self.assertIn("Host", waiting)
         self.client.history_data = [_match()]
         self.clock.now += 60
         await cog.tick()
-        self.assertIn("Alpha", cog.render(checked_at=None).blocks[1][0])
+        self.assertIn("Alpha", cog.render(checked_at=None).blocks[2][0])
+
+    async def test_server_stats_from_standings_lobbies_and_live_games(self) -> None:
+        self.client.standings = [{"pid": "a", "played": 3, "gf": 5}, {"pid": "b", "played": 2, "gf": 7}]
+        cog = self._cog()
+        await cog.tick()
+        stats = cog.render(checked_at=None).blocks[1][0]
+        self.assertIn("👥 **3** players online now", stats)  # two on the ice, one waiting in a lobby
+        self.assertIn("**2** players since the server opened", stats)
+        self.assertIn("🚨 **12** goals scored", stats)
 
     async def test_discord_error_shows_in_status_line(self) -> None:
         cog = self._cog()
@@ -990,3 +1014,43 @@ class ConfigTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ServerStatsTests(unittest.TestCase):
+    def _dropin(self) -> dict[str, Any]:
+        """A 3v3 team game won 4-1: each teammate's score is the team's."""
+        players = [{"pid": f"p{i}", "name": f"P{i}", "side": 0 if i < 3 else 1} for i in range(6)]
+        scores = {f"p{i}": 4 if i < 3 else 1 for i in range(6)}
+        return {"id": 9, "mode": "chel_dropin3", "players": players, "result": {"status": "confirmed", "scores": scores}}
+
+    def test_totals_count_players_with_games_and_each_team_goal_once(self) -> None:
+        standings = [{"pid": f"p{i}", "played": 1, "gf": 4 if i < 3 else 1} for i in range(6)]
+        standings += [{"pid": "a", "played": 1, "gf": 0}, {"pid": "b", "played": 1, "gf": 4},
+                      {"pid": "c", "played": 0, "gf": 0}]
+        totals = server_totals(standings, [self._dropin(), _finished(), _match()])
+        self.assertEqual(totals, ServerTotals(players=8, goals=4 + 1 + 4))
+
+    def test_ones_games_keep_every_players_goals(self) -> None:
+        match = {"players": [{"pid": "x", "side": 0}, {"pid": "y", "side": 1}, {"pid": "z", "side": 2}],
+                 "result": {"status": "confirmed", "scores": {"x": 0, "y": 2, "z": 1}}}
+        standings = [{"pid": k, "played": 1, "gf": g} for k, g in (("x", 0), ("y", 2), ("z", 1))]
+        self.assertEqual(server_totals(standings, [match]).goals, 3)
+
+    def test_no_standings_is_unknown(self) -> None:
+        self.assertIsNone(server_totals(None, [_finished()]))
+
+    def test_online_now_adds_live_players_and_lobby_seats(self) -> None:
+        games = live_games([_match()], {}, NOW)
+        self.assertEqual(online_now(games, [_lobby(), {"players": 3}, {"players": None}]), 2 + 1 + 3)
+        self.assertEqual(online_now([], []), 0)
+        self.assertIsNone(online_now(None, []))
+
+    def test_render_has_three_rows(self) -> None:
+        text = render_stats(1, ServerTotals(players=1234, goals=1))
+        self.assertEqual(text.splitlines(), [
+            "### 📊 Server stats",
+            "👥 **1** player online now",
+            "🧑‍🤝‍🧑 **1,234** players since the server opened",
+            "🚨 **1** goal scored",
+        ])
+        self.assertIn("**–** goals scored", render_stats(None, None))
